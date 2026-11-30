@@ -18,7 +18,8 @@ import type {
   SketchTemplateQueryDto,
   SubmitExploreAttemptDto,
 } from './dto/learner-query.dto.js';
-import { calculateSketchReward } from './sketch-reward.js';
+import { evaluateSketch } from './sketch-evaluator.js';
+import { getSketchTemplate } from './sketch-templates.js';
 import {
   DAILY_MISSION_COUNT,
   missionDate,
@@ -520,43 +521,69 @@ export class LearningService {
     const currentIdx = levels.findIndex((l) => l.id === input.level_id);
     if (currentIdx === -1) throw new BadRequestException(`level_id '${input.level_id}' tidak valid.`);
 
-    const reward = calculateSketchReward(input.stroke_count, input.total_points, input.duration_seconds);
+    const template = getSketchTemplate(input.level_id);
+    if (!template) {
+      throw new ServiceUnavailableException('Template gambar level ini belum tersedia.');
+    }
 
-    // Total bintang user saat ini dari semua aktivitas explore
-    const { data: pointsRows } = await db
-      .from('explore_attempts').select('points_awarded').eq('user_id', user.id);
-    const existingPoints = (pointsRows ?? []).reduce((s, r) => s + (r.points_awarded ?? 0), 0);
-    const totalStars = existingPoints + reward.score;
+    // Klien baru mengirim strokes. Klien lama tidak mengirim data bentuk,
+    // jadi tidak boleh mendapat bintang hanya dari durasi/jumlah coretan.
+    const evaluation = Array.isArray(input.strokes)
+      ? evaluateSketch(input.strokes, template)
+      : {
+          stars: 0 as const,
+          score: 0 as const,
+          precision: 0,
+          coverage: 0,
+          f1: 0,
+          majorPartCoverage: 0,
+          feedback: 'Perbarui aplikasi SKETCHOO untuk mendapatkan penilaian gambar.',
+        };
 
-    // Unlock level berikutnya (minimal 1 bintang = selalu unlock)
-    const nextLevel = levels[currentIdx + 1] ?? null;
+    const attemptStars = evaluation.stars;
+    const attemptScore = evaluation.score;
+    const nextLevel = attemptStars > 0 ? levels[currentIdx + 1] ?? null : null;
 
-    // Upsert progres level saat ini
+    // Baca progres lama tanpa menimpa rekor yang sudah lebih tinggi.
     const existingProg = await db
       .from('user_sketch_challenge_progress')
-      .select('high_stars, high_score, attempts_count')
+      .select('status, high_stars, high_score, attempts_count, last_artwork_url, completed_at')
       .eq('user_id', user.id)
       .eq('level_id', input.level_id)
       .maybeSingle();
 
+    if (existingProg.error) {
+      this.logger.error(`[SKETCH] progress-read failed: ${existingProg.error.message}`);
+      throw new ServiceUnavailableException('Hasil gambar belum tersimpan. Coba lagi.');
+    }
+
+    const prevStatus = existingProg.data?.status as string | undefined;
     const prevHighStars = existingProg.data?.high_stars ?? 0;
     const prevHighScore = existingProg.data?.high_score ?? 0;
     const prevAttempts = existingProg.data?.attempts_count ?? 0;
+    const nowIso = new Date().toISOString();
 
-    const newHighStars = Math.max(prevHighStars, reward.stars) as 1 | 2 | 3;
-    const newHighScore = Math.max(prevHighScore, reward.score);
+    const newHighStars = Math.max(prevHighStars, attemptStars);
+    const newHighScore = Math.max(prevHighScore, attemptScore);
 
-    // Progress wajib tersimpan sebelum response sukses dikirim.
-    const upsertCurrentProg = db.from('user_sketch_challenge_progress').upsert({
+    // Percobaan 0 bintang tetap menambah attempts_count, tetapi tidak
+    // menurunkan status/rekor dan tidak membuka level berikutnya.
+    const progressPayload = {
       user_id: user.id,
       level_id: input.level_id,
-      status: 'completed',
+      status: attemptStars > 0 ? 'completed' : prevStatus === 'completed' ? 'completed' : 'active',
       high_stars: newHighStars,
       high_score: newHighScore,
       attempts_count: prevAttempts + 1,
-      last_artwork_url: input.artwork_image_url ?? null,
-      completed_at: new Date().toISOString(),
-    }, { onConflict: 'user_id,level_id' });
+      last_artwork_url: attemptStars > 0
+        ? input.artwork_image_url ?? null
+        : existingProg.data?.last_artwork_url ?? null,
+      completed_at: attemptStars > 0 ? nowIso : existingProg.data?.completed_at ?? null,
+    };
+
+    const upsertCurrentProg = db
+      .from('user_sketch_challenge_progress')
+      .upsert(progressPayload, { onConflict: 'user_id,level_id' });
 
     const insertSubmission = db.from('sketch_challenge_submissions').insert({
       user_id: user.id,
@@ -564,29 +591,39 @@ export class LearningService {
       stroke_count: input.stroke_count,
       total_points: input.total_points,
       duration_seconds: input.duration_seconds,
-      stars_earned: reward.stars,
-      score_awarded: reward.score,
+      stars_earned: attemptStars,
+      score_awarded: attemptScore,
       artwork_image_url: input.artwork_image_url ?? null,
-      feedback_message: reward.feedback,
+      feedback_message: evaluation.feedback,
     });
 
-    // Unlock level berikutnya kalau belum ada record.
-    const [r1, r2] = await Promise.all([
-      upsertCurrentProg.then((r) => r),
-      insertSubmission.then((r) => r),
+    const [progressResult, submissionResult] = await Promise.all([
+      upsertCurrentProg,
+      insertSubmission,
     ]);
-    for (const [operation, result] of [
-      ['progress-save', r1],
-      ['submission-save', r2],
-    ] as const) {
-      if (result.error) {
-        this.logger.error(`[SKETCH] ${operation} failed: ${result.error.message}`);
-        throw new ServiceUnavailableException('Hasil gambar belum tersimpan. Coba lagi.');
-      }
+
+    if (progressResult.error) {
+      this.logger.error(`[SKETCH] progress-save failed: ${progressResult.error.message}`);
+      throw new ServiceUnavailableException('Hasil gambar belum tersimpan. Coba lagi.');
     }
 
-    if (nextLevel) {
-      const r3 = await db.from('user_sketch_challenge_progress').upsert({
+    if (submissionResult.error) {
+      // Database lama membatasi stars_earned 1–3. Setelah migrasi
+      // 202611300001 dijalankan, percobaan 0 bintang ikut tersimpan.
+      const isZeroStarConstraint =
+        attemptStars === 0 &&
+        submissionResult.error.code === '23514' &&
+        (submissionResult.error.message ?? '').includes('stars_earned');
+      if (!isZeroStarConstraint) {
+        this.logger.error(`[SKETCH] submission-save failed: ${submissionResult.error.message}`);
+        throw new ServiceUnavailableException('Hasil gambar belum tersimpan. Coba lagi.');
+      }
+      this.logger.warn('[SKETCH] zero-star submission skipped: stars_earned constraint not migrated yet');
+    }
+
+    // Unlock level berikutnya hanya kalau percobaan ini mendapat bintang.
+    if (attemptStars > 0 && nextLevel) {
+      const unlockResult = await db.from('user_sketch_challenge_progress').upsert({
         user_id: user.id,
         level_id: nextLevel.id,
         status: 'active',
@@ -596,18 +633,18 @@ export class LearningService {
         last_artwork_url: null,
         completed_at: null,
       }, { onConflict: 'user_id,level_id', ignoreDuplicates: true });
-      if ((r3 as { error?: { message?: string } }).error) {
-        this.logger.warn(`sketch-challenge-unlock: ${(r3 as { error?: { message?: string } }).error?.message}`);
+      if (unlockResult.error) {
+        this.logger.warn(`sketch-challenge-unlock: ${unlockResult.error.message}`);
       }
     }
 
     return {
       success: true,
-      stars_earned: reward.stars,
-      score_added: reward.score,
-      total_stars: totalStars,
+      stars_earned: attemptStars,
+      score_added: attemptScore,
+      total_stars: await this.totalLearningScore(user.id),
       unlocked_level_id: nextLevel?.id ?? null,
-      feedback_message: reward.feedback,
+      feedback_message: evaluation.feedback,
     };
   }
 
@@ -689,6 +726,31 @@ export class LearningService {
       grade_label: matched.grade_label ?? '',
       teacher_name: teacherName,
     };
+  }
+
+  private async totalLearningScore(userId: string): Promise<number> {
+    const db = this.supabase.getClient();
+    const [explore, sketch] = await Promise.all([
+      db.from('explore_attempts').select('points_awarded').eq('user_id', userId),
+      db.from('sketch_challenge_submissions').select('score_awarded').eq('user_id', userId),
+    ]);
+
+    if (explore.error) {
+      this.logger.warn(`[SCORE] explore-read failed: ${explore.error.message}`);
+    }
+    if (sketch.error) {
+      this.logger.warn(`[SCORE] sketch-read failed: ${sketch.error.message}`);
+    }
+
+    const exploreScore = (explore.data ?? []).reduce(
+      (sum, row) => sum + (row.points_awarded ?? 0),
+      0,
+    );
+    const sketchScore = (sketch.data ?? []).reduce(
+      (sum, row) => sum + (row.score_awarded ?? 0),
+      0,
+    );
+    return exploreScore + sketchScore;
   }
 
   private requireLearner(user: AuthUser) {

@@ -1,5 +1,7 @@
 import { Type } from 'class-transformer';
 import {
+  ArrayMaxSize,
+  IsArray,
   IsIn,
   IsInt,
   IsOptional,
@@ -18,7 +20,6 @@ export class LearnerListQueryDto {
   @Min(1)
   @Max(100)
   limit = 25;
-
 }
 
 export class CursorPageQueryDto extends LearnerListQueryDto {
@@ -94,6 +95,16 @@ export class CompleteSketchChallengeDto {
   @Min(0)
   duration_seconds!: number;
 
+  /**
+   * Normalized drawing polylines: [[[x, y], ...], ...].
+   * Values are relative to the guide width (0–1), so y may reach ~1.0833.
+   * Nested points are sanitized by the evaluator.
+   */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(80)
+  strokes?: unknown;
+
   @IsOptional()
   @IsString()
   @MaxLength(2048)
@@ -106,5 +117,3 @@ export class JoinClassroomDto {
   @MaxLength(32)
   code!: string;
 }
-
-
