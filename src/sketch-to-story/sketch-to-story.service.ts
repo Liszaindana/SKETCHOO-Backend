@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Injectable,
   Logger,
   NotFoundException,
@@ -8,31 +9,144 @@ import { v4 as uuidv4 } from 'uuid';
 import type { AuthUser } from '../auth/auth.types.js';
 import { SupabaseAdminService } from '../common/supabase/supabase-admin.service.js';
 import type {
+  GenerateStoryResponseDto,
   StoryStatusResponseDto,
   SubmitImageResponseDto,
   UpdateStoryFromMlDto,
 } from './dto/sketch-to-story.dto.js';
+import {
+  GeminiStoryClient,
+  type GeneratedStoryResult,
+} from './gemini-story.client.js';
 
 /** URL FastAPI ML service */
 const ML_SERVICE_URL = process.env['ML_SERVICE_URL'] ?? 'http://localhost:8000';
+const ML_CONFIDENCE_THRESHOLD = 0.4;
+const UNRECOGNIZED_LABELS = new Set([
+  '',
+  'unknown',
+  'unrecognized',
+  'tidak diketahui',
+  'none',
+  'null',
+]);
+
+interface MlPredictPayload {
+  detected_object?: string;
+  label?: string;
+  confidence?: number;
+  title?: string;
+  story_text?: string;
+  scenes?: unknown;
+}
 
 @Injectable()
 export class SketchToStoryService {
   private readonly logger = new Logger(SketchToStoryService.name);
 
-  constructor(private readonly supabase: SupabaseAdminService) {}
+  constructor(
+    private readonly supabase: SupabaseAdminService,
+    private readonly gemini: GeminiStoryClient,
+  ) {}
+
+  // ── Generate cerita: ML-first, fallback ke Gemini Vision ─────────────────
+
+  async generateStory(
+    user: AuthUser,
+    file?: Express.Multer.File,
+  ): Promise<GenerateStoryResponseDto> {
+    if (!file || !file.buffer || file.buffer.length === 0) {
+      throw new BadRequestException('File gambar wajib dikirim.');
+    }
+
+    const storyId = uuidv4();
+    this.logger.log(
+      `[sketch-to-story] generate user=${user.id} ` +
+        `file=${file.originalname} size=${file.size}B`,
+    );
+
+    let generated: GeneratedStoryResult | null = null;
+    let provider: 'ml' | 'ml+gemini' | 'gemini' = 'gemini';
+
+    // 1. Coba deteksi gambar lewat ML service terlebih dahulu.
+    const mlResult = await this._tryMlPredict(file);
+    if (mlResult) {
+      if (Array.isArray(mlResult.scenes) && mlResult.scenes.length > 0) {
+        generated = GeminiStoryClient.parseAndNormalize({
+          judul: mlResult.title ?? `Petualangan ${mlResult.detectedObject}`,
+          pesan_moral: 'Berbuat baik selalu membawa kebahagiaan.',
+          detected_object: mlResult.detectedObject,
+          scenes: mlResult.scenes,
+        });
+        provider = 'ml';
+      } else {
+        generated = await this.gemini.generateFromDetectedObject(
+          mlResult.detectedObject,
+          mlResult.title,
+          mlResult.storyText,
+        );
+        provider = 'ml+gemini';
+      }
+      this.logger.log(
+        `[sketch-to-story] ML detected "${mlResult.detectedObject}" ` +
+          `provider=${provider} story=${storyId}`,
+      );
+    }
+
+    // 2. Jika ML tidak bisa mendeteksi atau tidak aktif, lempar ke Gemini Vision.
+    if (!generated) {
+      this.logger.log(
+        `[sketch-to-story] ML unavailable/unrecognized -> fallback Gemini Vision story=${storyId}`,
+      );
+      generated = await this.gemini
+        .generateFromImage(file.buffer, file.mimetype)
+        .catch((err) => {
+          this.logger.error(`[sketch-to-story] Gemini generate failed: ${err}`);
+          throw new ServiceUnavailableException(
+            'Gagal membuat cerita dari gambar. Coba lagi.',
+          );
+        });
+      provider = 'gemini';
+    }
+
+    // Best-effort simpan ke Supabase agar riwayat tetap tercatat.
+    const storyText = generated.scenes.map((s) => s.teks).join('\n\n');
+    try {
+      const { error } = await this.supabase.getClient().from('stories').insert({
+        id: storyId,
+        user_id: user.id,
+        status: 'completed',
+        title: generated.judul.slice(0, 200),
+        story_text: storyText,
+        detected_object: generated.detected_object.slice(0, 200),
+        provider,
+        model:
+          provider === 'ml'
+            ? 'sketchoo-ml'
+            : process.env['GEMINI_MODEL']?.trim() || 'gemini-2.5-flash',
+        image_url: null,
+      });
+      if (error) {
+        this.logger.warn(
+          `[sketch-to-story] history insert skipped: ${error.message}`,
+        );
+      }
+    } catch (err) {
+      this.logger.warn(`[sketch-to-story] history insert error: ${err}`);
+    }
+
+    return {
+      story_id: storyId,
+      judul: generated.judul,
+      pesan_moral: generated.pesan_moral,
+      detected_object: generated.detected_object,
+      provider,
+      scenes: generated.scenes,
+    };
+  }
 
   // ── Submit gambar dari Flutter ─────────────────────────────────────────────
 
-  /**
-   * Terima file gambar dari Flutter:
-   * 1. Buat record story 'pending' di DB
-   * 2. Forward gambar ke ML service (fire-and-forget)
-   * 3. Return story_id ke Flutter untuk polling
-   *
-   * TODO: upload buffer ke Supabase Storage dan simpan image_url
-   *       setelah bucket 'story-images' dikonfigurasi.
-   */
   async submitImage(
     user: AuthUser,
     file: Express.Multer.File,
@@ -44,7 +158,6 @@ export class SketchToStoryService {
         `file=${file.originalname} size=${file.size}B`,
     );
 
-    // 1. Simpan record story awal dengan status pending
     const { error } = await this.supabase.getClient().from('stories').insert({
       id: storyId,
       user_id: user.id,
@@ -62,8 +175,6 @@ export class SketchToStoryService {
       );
     }
 
-    // 2. Forward ke ML service — fire and forget (tidak await)
-    //    ML service akan callback ke /ml-callback setelah selesai
     void this._forwardToMlService(storyId, file);
 
     return {
@@ -157,7 +268,86 @@ export class SketchToStoryService {
     );
   }
 
-  // ── Private: forward ke ML service ───────────────────────────────────────
+  // ── Private: ML sync predict & async forward ──────────────────────────────
+
+  private async _tryMlPredict(file: Express.Multer.File): Promise<{
+    detectedObject: string;
+    title?: string;
+    storyText?: string;
+    scenes?: unknown[];
+  } | null> {
+    const mlBaseUrl = (process.env['ML_SERVICE_URL'] ?? ML_SERVICE_URL).trim();
+    if (!mlBaseUrl) return null;
+
+    const secret = process.env['ML_CALLBACK_SECRET'] ?? '';
+    const url = `${mlBaseUrl.replace(/\/$/, '')}/predict`;
+
+    try {
+      const body = this._buildMultipartBody(file);
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'content-type': body.contentType,
+          'x-internal-secret': secret,
+        },
+        body: new Uint8Array(body.buffer),
+        signal: AbortSignal.timeout(10_000),
+      });
+
+      if (!response.ok) {
+        this.logger.warn(`[sketch-to-story] ML predict HTTP ${response.status}`);
+        return null;
+      }
+
+      const data = (await response.json()) as MlPredictPayload;
+      const rawObject = (data.detected_object ?? data.label ?? '').trim();
+
+      if (UNRECOGNIZED_LABELS.has(rawObject.toLowerCase())) {
+        return null;
+      }
+
+      if (
+        typeof data.confidence === 'number' &&
+        data.confidence < ML_CONFIDENCE_THRESHOLD
+      ) {
+        this.logger.log(
+          `[sketch-to-story] ML confidence terlalu rendah (${data.confidence}) untuk "${rawObject}"`,
+        );
+        return null;
+      }
+
+      return {
+        detectedObject: rawObject,
+        title: typeof data.title === 'string' ? data.title : undefined,
+        storyText:
+          typeof data.story_text === 'string' ? data.story_text : undefined,
+        scenes: Array.isArray(data.scenes) ? data.scenes : undefined,
+      };
+    } catch (err) {
+      this.logger.warn(`[sketch-to-story] ML predict tidak terjangkau: ${err}`);
+      return null;
+    }
+  }
+
+  private _buildMultipartBody(file: Express.Multer.File): {
+    contentType: string;
+    buffer: Buffer;
+  } {
+    const boundary = `----FormBoundary${Date.now()}`;
+    const filename = file.originalname || 'image.jpg';
+    const mimeType = file.mimetype || 'image/jpeg';
+
+    const header = Buffer.from(
+      `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="image"; filename="${filename}"\r\n` +
+        `Content-Type: ${mimeType}\r\n\r\n`,
+    );
+    const footer = Buffer.from(`\r\n--${boundary}--\r\n`);
+    return {
+      contentType: `multipart/form-data; boundary=${boundary}`,
+      buffer: Buffer.concat([header, file.buffer, footer]),
+    };
+  }
 
   private async _forwardToMlService(
     storyId: string,
@@ -167,27 +357,15 @@ export class SketchToStoryService {
     const url = `${ML_SERVICE_URL}/predict?story_id=${storyId}`;
 
     try {
-      // Buat FormData manual dengan boundary
-      const boundary = `----FormBoundary${Date.now()}`;
-      const filename = file.originalname || 'image.jpg';
-      const mimeType = file.mimetype || 'image/jpeg';
-
-      // Build multipart body
-      const header = Buffer.from(
-        `--${boundary}\r\n` +
-          `Content-Disposition: form-data; name="image"; filename="${filename}"\r\n` +
-          `Content-Type: ${mimeType}\r\n\r\n`,
-      );
-      const footer = Buffer.from(`\r\n--${boundary}--\r\n`);
-      const body = Buffer.concat([header, file.buffer, footer]);
+      const body = this._buildMultipartBody(file);
 
       const response = await fetch(url, {
         method: 'POST',
         headers: {
-          'content-type': `multipart/form-data; boundary=${boundary}`,
+          'content-type': body.contentType,
           'x-internal-secret': secret,
         },
-        body,
+        body: new Uint8Array(body.buffer),
       });
 
       if (!response.ok) {
@@ -198,7 +376,6 @@ export class SketchToStoryService {
         `[sketch-to-story] forwarded to ML service story=${storyId}`,
       );
     } catch (err) {
-      // Jika ML service tidak bisa dihubungi, langsung mark failed
       this.logger.error(
         `[sketch-to-story] failed to reach ML service story=${storyId}: ${err}`,
       );

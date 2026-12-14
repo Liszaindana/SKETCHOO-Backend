@@ -69,3 +69,58 @@ export class UpdateStoryFromMlDto {
   @MaxLength(2048)
   image_url?: string;
 }
+
+export class GeneratedStorySceneDto {
+  @ApiProperty()
+  teks!: string;
+
+  @ApiProperty({
+    enum: [
+      'village',
+      'forest',
+      'ocean',
+      'sky',
+      'home',
+      'space',
+      'default_stage',
+    ],
+  })
+  scene_theme!: string;
+
+  @ApiProperty({
+    enum: [
+      'idle_bounce',
+      'walk_hop',
+      'drive_slide',
+      'fly_float',
+      'swim_wave',
+      'celebrate_spin',
+    ],
+  })
+  motion_type!: string;
+
+  @ApiProperty({
+    enum: ['none', 'sparkle', 'boing', 'horn', 'birds', 'splash'],
+  })
+  sfx_type!: string;
+}
+
+export class GenerateStoryResponseDto {
+  @ApiProperty({ description: 'ID story yang dibuat (UUID)' })
+  story_id!: string;
+
+  @ApiProperty()
+  judul!: string;
+
+  @ApiProperty()
+  pesan_moral!: string;
+
+  @ApiProperty()
+  detected_object!: string;
+
+  @ApiPropertyOptional({ enum: ['ml', 'ml+gemini', 'gemini'] })
+  provider?: string;
+
+  @ApiProperty({ type: [GeneratedStorySceneDto] })
+  scenes!: GeneratedStorySceneDto[];
+}

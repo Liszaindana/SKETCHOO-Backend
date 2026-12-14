@@ -34,35 +34,65 @@ const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024;
 /** MIME type yang diizinkan */
 const ALLOWED_MIME = ['image/jpeg', 'image/png', 'image/webp'];
 
+const imageUploadInterceptor = () =>
+  FileInterceptor('image', {
+    storage: memoryStorage(),
+    limits: { fileSize: MAX_FILE_SIZE_BYTES },
+    fileFilter: (_, file, cb) => {
+      if (ALLOWED_MIME.includes(file.mimetype)) {
+        cb(null, true);
+      } else {
+        cb(
+          new ForbiddenException(
+            `Format file tidak didukung. Gunakan: ${ALLOWED_MIME.join(', ')}`,
+          ),
+          false,
+        );
+      }
+    },
+  });
+
 @ApiTags('Sketch to Story')
 @ApiBearerAuth()
 @Controller('sketch-to-story')
 export class SketchToStoryController {
   constructor(private readonly service: SketchToStoryService) {}
 
+  // ── POST /api/v1/sketch-to-story/generate ─────────────────────────────────
+
+  @Post('generate')
+  @UseGuards(SupabaseAuthGuard)
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @UseInterceptors(imageUploadInterceptor())
+  @ApiOperation({
+    summary: 'Generate cerita anak interaktif langsung dari gambar via Gemini',
+    description:
+      'Menerima file gambar (multipart/form-data) dan mengembalikan judul, ' +
+      'pesan moral, serta daftar adegan lengkap dengan tema latar, jenis gerak, dan SFX.',
+  })
+  @ApiConsumes('multipart/form-data')
+  @ApiBody({
+    schema: {
+      type: 'object',
+      properties: {
+        image: { type: 'string', format: 'binary' },
+      },
+      required: ['image'],
+    },
+  })
+  generateStory(
+    @CurrentUser() user: AuthUser,
+    @UploadedFile() file: Express.Multer.File,
+  ) {
+    return this.service.generateStory(user, file);
+  }
+
   // ── POST /api/v1/sketch-to-story/submit ───────────────────────────────────
 
   @Post('submit')
   @UseGuards(SupabaseAuthGuard)
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
-  @UseInterceptors(
-    FileInterceptor('image', {
-      storage: memoryStorage(),           // simpan di memory, bukan disk
-      limits: { fileSize: MAX_FILE_SIZE_BYTES },
-      fileFilter: (_, file, cb) => {
-        if (ALLOWED_MIME.includes(file.mimetype)) {
-          cb(null, true);
-        } else {
-          cb(
-            new ForbiddenException(
-              `Format file tidak didukung. Gunakan: ${ALLOWED_MIME.join(', ')}`,
-            ),
-            false,
-          );
-        }
-      },
-    }),
-  )
+  @UseInterceptors(imageUploadInterceptor())
   @ApiOperation({
     summary: 'Upload gambar untuk diproses menjadi cerita',
     description:
