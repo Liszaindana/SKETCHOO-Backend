@@ -8,5 +8,6 @@ import { LearningService } from './learning.service.js';
   imports: [AuthModule],
   controllers: [LearningController],
   providers: [LearningService, SupabaseAdminService],
+  exports: [LearningService],
 })
 export class LearningModule {}

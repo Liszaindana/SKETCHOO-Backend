@@ -90,6 +90,11 @@ export class LearningController {
     return this.learning.listExploreQuestions(user, query);
   }
 
+  @Get('explore/stages')
+  exploreStages(@CurrentUser() user: AuthUser) {
+    return this.learning.exploreStages(user);
+  }
+
   @Post('explore/attempts')
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
   submitExploreAttempt(
@@ -120,5 +125,10 @@ export class LearningController {
   @Get('progress/summary')
   progressSummary(@CurrentUser() user: AuthUser) {
     return this.learning.progressSummary(user);
+  }
+
+  @Get('leaderboard')
+  leaderboard(@CurrentUser() user: AuthUser) {
+    return this.learning.leaderboard(user);
   }
 }

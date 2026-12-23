@@ -3,11 +3,13 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { v4 as uuidv4 } from 'uuid';
 import type { AuthUser } from '../auth/auth.types.js';
 import { SupabaseAdminService } from '../common/supabase/supabase-admin.service.js';
+import { LearningService } from '../learning/learning.service.js';
 import type {
   GenerateStoryResponseDto,
   StoryStatusResponseDto,
@@ -47,6 +49,7 @@ export class SketchToStoryService {
   constructor(
     private readonly supabase: SupabaseAdminService,
     private readonly gemini: GeminiStoryClient,
+    @Optional() private readonly learning?: LearningService,
   ) {}
 
   // ── Generate cerita: ML-first, fallback ke Gemini Vision ─────────────────
@@ -133,6 +136,10 @@ export class SketchToStoryService {
       }
     } catch (err) {
       this.logger.warn(`[sketch-to-story] history insert error: ${err}`);
+    }
+
+    if (this.learning) {
+      await this.learning.incrementDailyMissionProgress(user.id, 'story');
     }
 
     return {

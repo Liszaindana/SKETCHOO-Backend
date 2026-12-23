@@ -241,6 +241,9 @@ export class LearningService {
     }).select('id, created_at').single();
     this.throwOnError(error, 'explore-attempt-create');
     if (!data) throw new ServiceUnavailableException('Jawaban tidak berhasil disimpan.');
+    if (isCorrect) {
+      await this.incrementDailyMissionProgress(user.id, 'explore');
+    }
     return {
       attempt_id: data.id,
       is_correct: isCorrect,
@@ -638,6 +641,10 @@ export class LearningService {
       }
     }
 
+    if (attemptStars > 0) {
+      await this.incrementDailyMissionProgress(user.id, 'sketch_challenge');
+    }
+
     return {
       success: true,
       stars_earned: attemptStars,
@@ -751,6 +758,185 @@ export class LearningService {
       0,
     );
     return exploreScore + sketchScore;
+  }
+
+  async exploreStages(user: AuthUser) {
+    this.requireLearner(user);
+    const db = this.supabase.getClient();
+    const { data, error } = await db
+      .from('explore_attempts')
+      .select('question_id, question:explore_questions(activity_type, prompt)')
+      .eq('user_id', user.id)
+      .eq('is_correct', true);
+    this.throwOnError(error, 'explore-stages');
+
+    const grouped = new Map<
+      string,
+      { question_id: string; activity_type: string; prompt: string; completed_count: number }
+    >();
+
+    for (const row of data ?? []) {
+      const q = row.question as { activity_type?: string; prompt?: string } | null;
+      const qid = row.question_id as string;
+      const existing = grouped.get(qid);
+      if (existing) {
+        existing.completed_count += 1;
+      } else {
+        grouped.set(qid, {
+          question_id: qid,
+          activity_type: q?.activity_type ?? 'counting',
+          prompt: q?.prompt ?? '',
+          completed_count: 1,
+        });
+      }
+    }
+
+    return { items: Array.from(grouped.values()) };
+  }
+
+  async leaderboard(user: AuthUser) {
+    this.requireLearner(user);
+    const db = this.supabase.getClient();
+    const [exploreRes, sketchRes, usersRes] = await Promise.all([
+      db.from('explore_attempts').select('user_id, points_awarded'),
+      db.from('sketch_challenge_submissions').select('user_id, score_awarded'),
+      db.auth.admin.listUsers({ page: 1, perPage: 200 }),
+    ]);
+
+    if (exploreRes.error) {
+      this.logger.warn(`[LEADERBOARD] explore-read failed: ${exploreRes.error.message}`);
+    }
+    if (sketchRes.error) {
+      this.logger.warn(`[LEADERBOARD] sketch-read failed: ${sketchRes.error.message}`);
+    }
+
+    const scores = new Map<string, number>();
+    for (const row of exploreRes.data ?? []) {
+      const uid = row.user_id as string | null;
+      if (!uid) continue;
+      scores.set(uid, (scores.get(uid) ?? 0) + (row.points_awarded ?? 0));
+    }
+    for (const row of sketchRes.data ?? []) {
+      const uid = row.user_id as string | null;
+      if (!uid) continue;
+      scores.set(uid, (scores.get(uid) ?? 0) + (row.score_awarded ?? 0));
+    }
+    if (!scores.has(user.id)) {
+      scores.set(user.id, 0);
+    }
+
+    const profileMap = new Map<string, { name: string; avatar: string | null }>();
+    for (const authUser of usersRes.data?.users ?? []) {
+      const role = authUser.app_metadata?.role as string | undefined;
+      if (role === 'admin' || role === 'superadmin') continue;
+      const metaName = authUser.user_metadata?.name;
+      const name =
+        typeof metaName === 'string' && metaName.trim().length > 0
+          ? metaName.trim()
+          : authUser.email?.split('@')[0] ?? 'Pelajar';
+      const avatar =
+        typeof authUser.user_metadata?.avatar === 'string'
+          ? authUser.user_metadata.avatar
+          : null;
+      profileMap.set(authUser.id, { name, avatar });
+    }
+    if (!profileMap.has(user.id)) {
+      profileMap.set(user.id, {
+        name: this.displayName(user),
+        avatar:
+          typeof user.user_metadata?.avatar === 'string'
+            ? user.user_metadata.avatar
+            : null,
+      });
+    }
+
+    const sorted = Array.from(scores.entries())
+      .filter(([uid]) => profileMap.has(uid))
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+
+    const items = sorted.slice(0, 50).map(([uid, score], index) => {
+      const profile = profileMap.get(uid)!;
+      return {
+        rank: index + 1,
+        user_id: uid,
+        name: profile.name,
+        avatar: profile.avatar,
+        score,
+        is_current_user: uid === user.id,
+      };
+    });
+
+    return { items };
+  }
+
+  async incrementDailyMissionProgress(
+    userId: string,
+    activityType: 'sketch_challenge' | 'explore' | 'story',
+  ): Promise<void> {
+    try {
+      const db = this.supabase.getClient();
+      const date = missionDate();
+      const dayStart = missionDayStartIso(date);
+
+      const { data: missions, error } = await db
+        .from('missions')
+        .select('id, activity_type, target_count, sort_order')
+        .eq('is_active', true)
+        .order('sort_order', { ascending: true })
+        .order('id', { ascending: true })
+        .limit(200);
+      if (error || !missions?.length) return;
+
+      const daily = selectDailyMissions(missions, date).filter(
+        (m) => m.activity_type === activityType || m.activity_type === 'mixed',
+      );
+      if (!daily.length) return;
+
+      const { data: progressRows } = await db
+        .from('user_mission_progress')
+        .select('id, mission_id, progress_count, status')
+        .eq('user_id', userId)
+        .in(
+          'mission_id',
+          daily.map((m) => m.id),
+        )
+        .gte('updated_at', dayStart);
+
+      const existingMap = new Map<string, { id: string; progress_count: number; status: string }>();
+      for (const row of progressRows ?? []) {
+        existingMap.set(row.mission_id as string, {
+          id: row.id as string,
+          progress_count: (row.progress_count as number | null) ?? 0,
+          status: (row.status as string | null) ?? 'not_started',
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      for (const mission of daily) {
+        const target = Math.max(1, (mission.target_count as number | null) ?? 1);
+        const existing = existingMap.get(mission.id as string);
+        if (existing?.status === 'completed') continue;
+
+        const nextCount = Math.min(target, (existing?.progress_count ?? 0) + 1);
+        const completed = nextCount >= target;
+        const payload = {
+          user_id: userId,
+          mission_id: mission.id,
+          progress_count: nextCount,
+          status: completed ? 'completed' : 'in_progress',
+          completed_at: completed ? nowIso : null,
+          updated_at: nowIso,
+        };
+
+        if (existing?.id) {
+          await db.from('user_mission_progress').update(payload).eq('id', existing.id);
+        } else {
+          await db.from('user_mission_progress').insert(payload);
+        }
+      }
+    } catch (err) {
+      this.logger.warn(`[MISSION] auto-progress update skipped: ${err}`);
+    }
   }
 
   private requireLearner(user: AuthUser) {
