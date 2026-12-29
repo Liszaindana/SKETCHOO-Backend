@@ -1,3 +1,4 @@
+import { ForbiddenException } from '@nestjs/common';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AuthUser } from '../auth/auth.types.js';
 import type { SupabaseAdminService } from '../common/supabase/supabase-admin.service.js';
@@ -149,5 +150,31 @@ describe('SketchToStoryService.generateStory (ML-first -> Gemini fallback)', () 
     expect(result.provider).toBe('gemini');
     expect(result.detected_object).toBe('kucing');
     expect(generateFromImage).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects admin and superadmin accounts from generateStory', async () => {
+    const service = new SketchToStoryService(
+      createMockSupabase(),
+      {
+        generateFromDetectedObject: vi.fn(),
+        generateFromImage: vi.fn(),
+      } as unknown as GeminiStoryClient,
+    );
+
+    const adminUser = {
+      ...dummyUser,
+      app_metadata: { role: 'admin' },
+    } as AuthUser;
+    const superadminUser = {
+      ...dummyUser,
+      app_metadata: { role: 'superadmin' },
+    } as AuthUser;
+
+    await expect(service.generateStory(adminUser, dummyFile)).rejects.toThrow(
+      ForbiddenException,
+    );
+    await expect(
+      service.generateStory(superadminUser, dummyFile),
+    ).rejects.toThrow(ForbiddenException);
   });
 });

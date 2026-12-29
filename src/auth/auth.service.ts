@@ -86,7 +86,7 @@ export class AuthService {
     };
   }
 
-  async login(email: string, password: string) {
+  async login(email: string, password: string, portal?: string) {
     const startedAt = performance.now();
     const normalizedEmail = this.normalizeEmail(email);
     this.logger.log(`[AUTH] login start email=${this.maskEmail(normalizedEmail)}`);
@@ -119,6 +119,8 @@ export class AuthService {
       throw new UnauthorizedException('Email atau password salah.');
     }
 
+    this.assertPortalAccess(data.user, portal);
+
     const totalDuration = Math.round(performance.now() - startedAt);
     this.logger.log(`[AUTH] login total duration=${totalDuration}ms response status=200`);
     return {
@@ -134,6 +136,7 @@ export class AuthService {
     id_token: string;
     access_token?: string;
     nonce?: string;
+    portal?: string;
   }) {
     let result;
     try {
@@ -158,6 +161,8 @@ export class AuthService {
       throw new UnauthorizedException('Autentikasi Google gagal. Silakan coba masuk kembali.');
     }
 
+    this.assertPortalAccess(data.user, input.portal);
+
     return {
       user: this.toPublicUser(data.user),
       access_token: data.session.access_token,
@@ -167,7 +172,7 @@ export class AuthService {
     };
   }
 
-  async refresh(refreshToken: string) {
+  async refresh(refreshToken: string, portal?: string) {
     const { data, error } = await this.publicClient().auth.refreshSession({
       refresh_token: refreshToken,
     });
@@ -180,6 +185,8 @@ export class AuthService {
     if (error || !data.session || !data.user) {
       throw new UnauthorizedException('Refresh token tidak valid atau kedaluwarsa.');
     }
+
+    this.assertPortalAccess(data.user, portal);
 
     return {
       user: this.toPublicUser(data.user),
@@ -456,9 +463,54 @@ export class AuthService {
       name,
       avatar,
       email: user.email ?? null,
-      role: user.app_metadata?.role ?? 'user',
+      role: this.resolveRole(user),
       created_at: user.created_at,
     };
+  }
+
+  private resolveRole(user: User): string {
+    const raw = user.app_metadata?.role;
+    return typeof raw === 'string' && raw.trim() ? raw.trim().toLowerCase() : 'user';
+  }
+
+  assertPortalAccess(user: User, portal?: string) {
+    const normalizedPortal = portal?.trim().toLowerCase();
+    if (!normalizedPortal) return;
+
+    const role = this.resolveRole(user);
+    if (normalizedPortal === 'mobile') {
+      if (role !== 'user') {
+        throw new ForbiddenException({
+          code: 'ROLE_NOT_ALLOWED',
+          message: 'Akun admin atau superadmin hanya dapat masuk melalui portal web SKETCHOO.',
+        });
+      }
+      return;
+    }
+
+    if (normalizedPortal === 'web') {
+      if (role !== 'admin' && role !== 'superadmin') {
+        throw new ForbiddenException({
+          code: 'ROLE_NOT_ALLOWED',
+          message: 'Akun siswa atau pembelajar hanya dapat masuk melalui aplikasi mobile SKETCHOO.',
+        });
+      }
+      return;
+    }
+
+    if (normalizedPortal === 'admin' && role !== 'admin') {
+      throw new ForbiddenException({
+        code: 'ROLE_NOT_ALLOWED',
+        message: 'Akses ini khusus untuk akun admin sekolah.',
+      });
+    }
+
+    if (normalizedPortal === 'superadmin' && role !== 'superadmin') {
+      throw new ForbiddenException({
+        code: 'ROLE_NOT_ALLOWED',
+        message: 'Akses ini khusus untuk akun superadmin.',
+      });
+    }
   }
 
   private normalizeEmail(email: string) {

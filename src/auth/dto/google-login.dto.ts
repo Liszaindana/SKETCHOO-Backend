@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsJWT, IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsIn, IsJWT, IsOptional, IsString, MaxLength } from 'class-validator';
 
 export class GoogleLoginDto {
   @ApiProperty({
@@ -24,4 +24,12 @@ export class GoogleLoginDto {
   @IsString()
   @MaxLength(512)
   nonce?: string;
+
+  @ApiPropertyOptional({
+    description: 'Target portal requesting login (mobile, web, admin, superadmin).',
+    enum: ['mobile', 'web', 'admin', 'superadmin'],
+  })
+  @IsOptional()
+  @IsIn(['mobile', 'web', 'admin', 'superadmin'])
+  portal?: 'mobile' | 'web' | 'admin' | 'superadmin';
 }

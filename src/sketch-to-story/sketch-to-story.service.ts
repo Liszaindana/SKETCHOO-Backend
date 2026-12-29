@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Injectable,
   Logger,
   NotFoundException,
@@ -58,6 +59,7 @@ export class SketchToStoryService {
     user: AuthUser,
     file?: Express.Multer.File,
   ): Promise<GenerateStoryResponseDto> {
+    this.requireLearner(user);
     if (!file || !file.buffer || file.buffer.length === 0) {
       throw new BadRequestException('File gambar wajib dikirim.');
     }
@@ -158,6 +160,7 @@ export class SketchToStoryService {
     user: AuthUser,
     file: Express.Multer.File,
   ): Promise<SubmitImageResponseDto> {
+    this.requireLearner(user);
     const storyId = uuidv4();
 
     this.logger.log(
@@ -199,6 +202,7 @@ export class SketchToStoryService {
     user: AuthUser,
     storyId: string,
   ): Promise<StoryStatusResponseDto> {
+    this.requireLearner(user);
     const { data, error } = await this.supabase
       .getClient()
       .from('stories')
@@ -273,6 +277,13 @@ export class SketchToStoryService {
     this.logger.warn(
       `[sketch-to-story] marked as failed story=${storyId}`,
     );
+  }
+
+  private requireLearner(user: AuthUser) {
+    const role = user.app_metadata?.role;
+    if (role === 'admin' || role === 'superadmin') {
+      throw new ForbiddenException('Endpoint ini khusus untuk akun pembelajar.');
+    }
   }
 
   // ── Private: ML sync predict & async forward ──────────────────────────────

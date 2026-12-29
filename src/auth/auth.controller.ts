@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Headers,
   HttpCode,
   HttpStatus,
   Post,
@@ -34,22 +35,41 @@ export class AuthController {
   @Post('login')
   @HttpCode(HttpStatus.OK)
   @Throttle({ default: { limit: 5, ttl: 60_000 } })
-  login(@Body() body: LoginDto) {
-    return this.authService.login(body.email, body.password);
+  login(
+    @Body() body: LoginDto,
+    @Headers('x-app-portal') portalHeader?: string,
+  ) {
+    return this.authService.login(
+      body.email,
+      body.password,
+      body.portal ?? portalHeader,
+    );
   }
 
   @Post('google')
   @HttpCode(HttpStatus.OK)
   @Throttle({ default: { limit: 5, ttl: 60_000 } })
-  loginWithGoogle(@Body() body: GoogleLoginDto) {
-    return this.authService.loginWithGoogle(body);
+  loginWithGoogle(
+    @Body() body: GoogleLoginDto,
+    @Headers('x-app-portal') portalHeader?: string,
+  ) {
+    return this.authService.loginWithGoogle({
+      ...body,
+      portal: body.portal ?? portalHeader,
+    });
   }
 
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
-  refresh(@Body() body: RefreshDto) {
-    return this.authService.refresh(body.refresh_token);
+  refresh(
+    @Body() body: RefreshDto,
+    @Headers('x-app-portal') portalHeader?: string,
+  ) {
+    return this.authService.refresh(
+      body.refresh_token,
+      body.portal ?? portalHeader,
+    );
   }
 
   @Post('resend-verification')
