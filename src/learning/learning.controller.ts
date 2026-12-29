@@ -127,6 +127,17 @@ export class LearningController {
     return this.learning.progressSummary(user);
   }
 
+  @Get('badges')
+  badges(@CurrentUser() user: AuthUser) {
+    return this.learning.listBadges(user);
+  }
+
+  /** Badge yang baru didapat, untuk popup perayaan di aplikasi. */
+  @Post('badges/check')
+  checkBadges(@CurrentUser() user: AuthUser) {
+    return this.learning.takeNewBadges(user);
+  }
+
   @Get('leaderboard')
   leaderboard(@CurrentUser() user: AuthUser) {
     return this.learning.leaderboard(user);

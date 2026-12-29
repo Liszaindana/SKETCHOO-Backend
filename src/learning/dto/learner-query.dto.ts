@@ -58,8 +58,8 @@ export class SketchTemplateQueryDto extends CursorPageQueryDto {
 }
 
 export class ExploreQuestionQueryDto extends CursorPageQueryDto {
-  @IsIn(['object_recognition', 'body_parts', 'counting'])
-  activity_type!: 'object_recognition' | 'body_parts' | 'counting';
+  @IsIn(['object_recognition', 'body_parts', 'counting', 'puzzle'])
+  activity_type!: 'object_recognition' | 'body_parts' | 'counting' | 'puzzle';
 
   @IsOptional()
   @IsIn(['easy', 'medium', 'hard'])

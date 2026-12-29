@@ -95,6 +95,7 @@ Endpoint berikut memerlukan Bearer token untuk akun pembelajar:
 - `GET /api/v1/dashboard`
 - `GET /api/v1/missions`
 - `GET /api/v1/sketch/templates` dan `GET /api/v1/sketch/submissions`
+- `GET /api/v1/badges` dan `POST /api/v1/badges/check` (badge baru untuk popup, masing-masing hanya dikirim sekali)
 - `GET /api/v1/explore/activities`, `GET /api/v1/explore/questions`, dan `POST /api/v1/explore/attempts`
 - `GET /api/v1/stories` dan `GET /api/v1/stories/:story_id`
 - `GET /api/v1/history` dan `GET /api/v1/progress/summary`

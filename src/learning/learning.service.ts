@@ -18,6 +18,7 @@ import type {
   SketchTemplateQueryDto,
   SubmitExploreAttemptDto,
 } from './dto/learner-query.dto.js';
+import { BadgeService } from './badge.service.js';
 import { evaluateSketch } from './sketch-evaluator.js';
 import { getSketchTemplate } from './sketch-templates.js';
 import {
@@ -44,6 +45,11 @@ const EXPLORE_ACTIVITIES = [
     title: 'Berhitung',
     description: 'Hitung benda bersama SKETCHOO',
   },
+  {
+    key: 'puzzle',
+    title: 'Susun Gambar',
+    description: 'Susun kepingan jadi gambar utuh',
+  },
 ] as const;
 
 type HistoryCursor = { created_at: string; id: string };
@@ -61,7 +67,10 @@ type HistoryItem = {
 export class LearningService {
   private readonly logger = new Logger(LearningService.name);
 
-  constructor(private readonly supabase: SupabaseAdminService) {}
+  constructor(
+    private readonly supabase: SupabaseAdminService,
+    private readonly badges: BadgeService,
+  ) {}
 
   async dashboard(user: AuthUser) {
     this.requireLearner(user);
@@ -70,10 +79,9 @@ export class LearningService {
     const todayIso = today.toISOString();
     const missionDayStart = missionDayStartIso(missionDate());
     const db = this.supabase.getClient();
-    const [sketches, attempts, stories, completedMissions, missionPage, points] =
+    const [sketchesToday, attempts, stories, completedMissions, missionPage, points] =
       await Promise.all([
-        db.from('sketch_submissions').select('id', { count: 'exact', head: true })
-          .eq('user_id', user.id).gte('created_at', todayIso),
+        this.countSketches(user.id, todayIso),
         db.from('explore_attempts').select('id', { count: 'exact', head: true })
           .eq('user_id', user.id).gte('created_at', todayIso),
         db.from('stories').select('id', { count: 'exact', head: true })
@@ -83,13 +91,12 @@ export class LearningService {
         this.listMissions(user, { limit: 3 }),
         db.from('explore_attempts').select('points_awarded').eq('user_id', user.id),
       ]);
-    this.throwOnError(sketches.error, 'dashboard-sketch-count');
     this.throwOnError(attempts.error, 'dashboard-explore-count');
     this.throwOnError(stories.error, 'dashboard-story-count');
     this.throwOnError(completedMissions.error, 'dashboard-mission-count');
     this.throwOnError(points.error, 'dashboard-points');
 
-    const completedToday = (sketches.count ?? 0) + (attempts.count ?? 0) + (stories.count ?? 0);
+    const completedToday = sketchesToday + (attempts.count ?? 0) + (stories.count ?? 0);
     return {
       greeting_name: this.displayName(user),
       daily_adventure: {
@@ -305,9 +312,10 @@ export class LearningService {
     const today = new Date();
     today.setUTCHours(0, 0, 0, 0);
     const missionDayStart = missionDayStartIso(missionDate());
-    const [sketchCount, storyCount, completedMissions, points] = await Promise.all([
+    const [sketchCount, storyCount, badgesUnlocked, completedMissions, points] = await Promise.all([
       this.countSketches(user.id),
       this.countStories(user.id),
+      this.badges.countOwned(user.id),
       this.supabase.getClient().from('user_mission_progress').select('id', { count: 'exact', head: true })
         .eq('user_id', user.id).eq('status', 'completed').gte('updated_at', missionDayStart),
       this.supabase.getClient().from('explore_attempts').select('points_awarded').eq('user_id', user.id),
@@ -315,7 +323,7 @@ export class LearningService {
     this.throwOnError(completedMissions.error, 'progress-mission-count');
     this.throwOnError(points.error, 'progress-points');
     const [todaySketch, todayExplore, todayStory] = await Promise.all([
-      this.countSince('sketch_submissions', user.id, today.toISOString()),
+      this.countSketches(user.id, today.toISOString()),
       this.countSince('explore_attempts', user.id, today.toISOString()),
       this.countSince('stories', user.id, today.toISOString(), 'completed'),
     ]);
@@ -325,7 +333,18 @@ export class LearningService {
       total_points: (points.data ?? []).reduce((sum, row) => sum + (row.points_awarded ?? 0), 0),
       sketches_completed: sketchCount,
       stories_created: storyCount,
+      badges_unlocked: badgesUnlocked,
     };
+  }
+
+  async listBadges(user: AuthUser) {
+    this.requireLearner(user);
+    return this.badges.list(user.id);
+  }
+
+  async takeNewBadges(user: AuthUser) {
+    this.requireLearner(user);
+    return this.badges.takeNew(user.id);
   }
 
   private async historyPage(
@@ -416,8 +435,19 @@ export class LearningService {
     }
   }
 
-  private async countSketches(userId: string) {
-    return this.countTable('sketch_submissions', userId);
+  /** Gambar dari template lama ditambah Sketch Challenge yang dapat bintang. */
+  private async countSketches(userId: string, since?: string) {
+    let challenges = this.supabase.getClient().from('sketch_challenge_submissions')
+      .select('id', { count: 'exact', head: true }).eq('user_id', userId).gt('stars_earned', 0);
+    if (since) challenges = challenges.gte('created_at', since);
+    const [legacyCount, { count, error }] = await Promise.all([
+      since
+        ? this.countSince('sketch_submissions', userId, since)
+        : this.countTable('sketch_submissions', userId),
+      challenges,
+    ]);
+    this.throwOnError(error, 'count-sketch-challenge');
+    return legacyCount + (count ?? 0);
   }
 
   private async countStories(userId: string) {
@@ -892,22 +922,24 @@ export class LearningService {
       );
       if (!daily.length) return;
 
-      const { data: progressRows } = await db
+      // Satu baris per misi dipakai ulang; baris hari sebelumnya dimulai dari 0.
+      const { data: progressRows, error: progressError } = await db
         .from('user_mission_progress')
-        .select('id, mission_id, progress_count, status')
+        .select('id, mission_id, progress_count, status, updated_at')
         .eq('user_id', userId)
         .in(
           'mission_id',
           daily.map((m) => m.id),
-        )
-        .gte('updated_at', dayStart);
+        );
+      if (progressError) throw new Error(progressError.message);
 
       const existingMap = new Map<string, { id: string; progress_count: number; status: string }>();
       for (const row of progressRows ?? []) {
+        const isToday = new Date(row.updated_at as string) >= new Date(dayStart);
         existingMap.set(row.mission_id as string, {
           id: row.id as string,
-          progress_count: (row.progress_count as number | null) ?? 0,
-          status: (row.status as string | null) ?? 'not_started',
+          progress_count: isToday ? ((row.progress_count as number | null) ?? 0) : 0,
+          status: isToday ? ((row.status as string | null) ?? 'not_started') : 'not_started',
         });
       }
 
@@ -928,10 +960,23 @@ export class LearningService {
           updated_at: nowIso,
         };
 
-        if (existing?.id) {
-          await db.from('user_mission_progress').update(payload).eq('id', existing.id);
-        } else {
-          await db.from('user_mission_progress').insert(payload);
+        const { error: saveError } = existing?.id
+          ? await db.from('user_mission_progress').update(payload).eq('id', existing.id)
+          : await db.from('user_mission_progress').insert(payload);
+        if (saveError) {
+          this.logger.warn(`[MISSION] progress save failed: ${saveError.message}`);
+          continue;
+        }
+
+        if (completed) {
+          // Catatan permanen untuk badge Master Misi.
+          const { error: logError } = await db.from('user_mission_completions').upsert(
+            { user_id: userId, mission_id: mission.id, completed_on: date },
+            { onConflict: 'user_id,mission_id,completed_on', ignoreDuplicates: true },
+          );
+          if (logError) {
+            this.logger.warn(`[MISSION] completion log failed: ${logError.message}`);
+          }
         }
       }
     } catch (err) {
