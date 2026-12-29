@@ -3,13 +3,20 @@ import { SupabaseAdminService } from '../common/supabase/supabase-admin.service.
 
 /** Syarat badge. Nama dan gambarnya ada di aplikasi (badge_catalog.dart). */
 export const BADGE_TARGETS = {
-  pelukis_hebat: 1,
+  /** Semua level Sketch Challenge. */
+  pelukis_hebat: 5,
+  /** Level berbeda dengan 3 bintang. */
   kreatif_banget: 3,
-  penjelajah_cilik: 3,
-  si_jago_cerita: 3,
-  master_misi: 5,
-  jago_puzzle: 4,
+  /** Semua stage: 3 Kenali Huruf + 4 Hitung Hewan + 4 Susun Gambar. */
+  penjelajah_cilik: 11,
+  si_jago_cerita: 10,
+  master_misi: 20,
+  /** 4 puzzle, masing-masing PUZZLE_REPEATS kali. */
+  jago_puzzle: 12,
 } as const;
+
+const PERFECT_STARS = 3;
+const PUZZLE_REPEATS = 3;
 
 export type BadgeId = keyof typeof BADGE_TARGETS;
 
@@ -110,7 +117,8 @@ export class BadgeService {
       case 'kreatif_banget': {
         // Satu baris per level, jadi mengulang level yang sama tidak menambah.
         const { data, error } = await db.from('user_sketch_challenge_progress')
-          .select('level_id').eq('user_id', userId).gt('high_stars', 0).limit(target);
+          .select('level_id').eq('user_id', userId)
+          .gte('high_stars', id === 'kreatif_banget' ? PERFECT_STARS : 1).limit(target);
         this.throwOnError(error, id);
         return data?.length ?? 0;
       }
@@ -127,32 +135,31 @@ export class BadgeService {
         this.throwOnError(error, id);
         return data?.length ?? 0;
       }
+      // Stage berbeda; mengulang stage yang sama tidak menambah.
       case 'penjelajah_cilik':
-        return this.countTrue(EXPLORE_GAMES.map(async (game) => {
-          const { data, error } = await db.from('explore_attempts')
-            .select('id, explore_questions!inner(activity_type)')
-            .eq('user_id', userId).eq('is_correct', true)
-            .eq('explore_questions.activity_type', game).limit(1);
-          this.throwOnError(error, id);
-          return Boolean(data?.length);
-        }));
-      case 'jago_puzzle': {
-        const { data: puzzles, error } = await db.from('explore_questions')
-          .select('id').eq('activity_type', 'puzzle').limit(20);
-        this.throwOnError(error, id);
-        return this.countTrue((puzzles ?? []).map(async (puzzle) => {
-          const { data, error: attemptError } = await db.from('explore_attempts')
-            .select('id').eq('user_id', userId).eq('is_correct', true)
-            .eq('question_id', puzzle.id).limit(1);
-          this.throwOnError(attemptError, id);
-          return Boolean(data?.length);
-        }));
-      }
+        return this.countCorrect(id, userId, EXPLORE_GAMES, 1);
+      // Tiap puzzle dihitung paling banyak PUZZLE_REPEATS kali.
+      case 'jago_puzzle':
+        return this.countCorrect(id, userId, ['puzzle'], PUZZLE_REPEATS);
     }
   }
 
-  private async countTrue(checks: Promise<boolean>[]): Promise<number> {
-    return (await Promise.all(checks)).filter(Boolean).length;
+  /** Total jawaban benar, maksimal `perQuestion` untuk setiap soal. */
+  private async countCorrect(
+    id: BadgeId, userId: string, games: string[], perQuestion: number,
+  ): Promise<number> {
+    const db = this.supabase.getClient();
+    const { data: questions, error } = await db.from('explore_questions')
+      .select('id').in('activity_type', games).limit(50);
+    this.throwOnError(error, id);
+    const counts = await Promise.all((questions ?? []).map(async (question) => {
+      const { data, error: attemptError } = await db.from('explore_attempts')
+        .select('id').eq('user_id', userId).eq('is_correct', true)
+        .eq('question_id', question.id).limit(perQuestion);
+      this.throwOnError(attemptError, id);
+      return data?.length ?? 0;
+    }));
+    return counts.reduce((sum, count) => sum + count, 0);
   }
 
   private isMissingTable(error: DbError): boolean {

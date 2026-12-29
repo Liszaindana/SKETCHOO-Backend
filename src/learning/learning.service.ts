@@ -129,7 +129,8 @@ export class LearningService {
     // lalu dipecah menjadi set harian sesuai `sort_order`.
     const { data, error } = await db
       .from('missions')
-      .select('id, title, description, activity_type, target_count, reward_points, icon_key, sort_order')
+      // '*' supaya tetap jalan sebelum kolom game_key dimigrasikan.
+      .select('*')
       .eq('is_active', true)
       .order('sort_order', { ascending: true })
       .order('id', { ascending: true })
@@ -159,6 +160,7 @@ export class LearningService {
           title: mission.title,
           description: mission.description,
           activity_type: mission.activity_type,
+          game_key: mission.game_key ?? null,
           progress: saved?.progress_count ?? 0,
           target: mission.target_count,
           reward_points: mission.reward_points,
@@ -229,7 +231,7 @@ export class LearningService {
     this.requireLearner(user);
     const db = this.supabase.getClient();
     const { data: question, error: questionError } = await db.from('explore_questions')
-      .select('id, prompt, options, correct_answer')
+      .select('id, activity_type, prompt, options, correct_answer')
       .eq('id', input.question_id).eq('is_active', true).maybeSingle();
     this.throwOnError(questionError, 'explore-attempt-question');
     if (!question) throw new NotFoundException('Soal tidak ditemukan atau tidak aktif.');
@@ -249,7 +251,7 @@ export class LearningService {
     this.throwOnError(error, 'explore-attempt-create');
     if (!data) throw new ServiceUnavailableException('Jawaban tidak berhasil disimpan.');
     if (isCorrect) {
-      await this.incrementDailyMissionProgress(user.id, 'explore');
+      await this.incrementDailyMissionProgress(user.id, 'explore', question.activity_type);
     }
     return {
       attempt_id: data.id,
@@ -902,6 +904,8 @@ export class LearningService {
   async incrementDailyMissionProgress(
     userId: string,
     activityType: 'sketch_challenge' | 'explore' | 'story',
+    /** Game Explore yang dimainkan (explore_questions.activity_type). */
+    gameKey?: string,
   ): Promise<void> {
     try {
       const db = this.supabase.getClient();
@@ -910,7 +914,7 @@ export class LearningService {
 
       const { data: missions, error } = await db
         .from('missions')
-        .select('id, activity_type, target_count, sort_order')
+        .select('*')
         .eq('is_active', true)
         .order('sort_order', { ascending: true })
         .order('id', { ascending: true })
@@ -918,7 +922,9 @@ export class LearningService {
       if (error || !missions?.length) return;
 
       const daily = selectDailyMissions(missions, date).filter(
-        (m) => m.activity_type === activityType || m.activity_type === 'mixed',
+        (m) =>
+          m.activity_type === 'mixed' ||
+          (m.activity_type === activityType && (!m.game_key || m.game_key === gameKey)),
       );
       if (!daily.length) return;
 

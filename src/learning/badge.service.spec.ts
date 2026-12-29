@@ -73,8 +73,8 @@ describe('badge dan misi', () => {
     badges = new BadgeService(supabase);
     learning = new LearningService(supabase, badges);
     db.tables.explore_questions = [
-      { id: 'huruf', activity_type: 'object_recognition' },
-      { id: 'hitung', activity_type: 'counting' },
+      ...['a', 'b', 'c'].map((id) => ({ id: `huruf-${id}`, activity_type: 'object_recognition' })),
+      ...['a', 'b', 'c', 'd'].map((id) => ({ id: `hitung-${id}`, activity_type: 'counting' })),
       ...['a', 'b', 'c', 'd'].map((id) => ({ id: `puzzle-${id}`, activity_type: 'puzzle' })),
     ];
   });
@@ -89,40 +89,56 @@ describe('badge dan misi', () => {
     expect(await badges.takeNew(USER)).toEqual({ new_badges: [] });
   });
 
-  it('Penjelajah Cilik butuh tiga game berbeda dengan jawaban benar', async () => {
-    attempt('huruf'); attempt('huruf'); attempt('hitung'); attempt('puzzle-a', false);
-    expect(await badge('penjelajah_cilik')).toMatchObject({ current: 2, owned: false });
-    attempt('puzzle-a');
-    expect(await badge('penjelajah_cilik')).toMatchObject({ current: 3, owned: true });
+  /** Progres Sketch Challenge: satu angka bintang per level. */
+  const sketch = (...stars: number[]) => {
+    db.tables.user_sketch_challenge_progress = stars.map((high_stars, i) => (
+      { user_id: USER, level_id: `level-${i}`, high_stars }));
+  };
+
+  it('Penjelajah Cilik butuh semua stage dari ketiga game', async () => {
+    const stages = db.tables.explore_questions!.map((q) => q.id as string);
+    for (let i = 0; i < 20; i++) attempt('huruf-a');
+    attempt('hitung-a', false);
+    expect(await badge('penjelajah_cilik')).toMatchObject({ current: 1, target: 11, owned: false });
+    stages.slice(1, -1).forEach((id) => attempt(id));
+    expect(await badge('penjelajah_cilik')).toMatchObject({ current: 10, owned: false });
+    attempt(stages.at(-1)!);
+    expect((await badge('penjelajah_cilik')).owned).toBe(true);
   });
 
-  it('Jago Puzzle menghitung stage berbeda, bukan pengulangan', async () => {
-    for (let i = 0; i < 5; i++) attempt('puzzle-a');
-    expect(await badge('jago_puzzle')).toMatchObject({ current: 1, owned: false });
-    ['b', 'c', 'd'].forEach((id) => attempt(`puzzle-${id}`));
+  it('Jago Puzzle butuh keempat puzzle, masing-masing 3 kali', async () => {
+    for (let i = 0; i < 20; i++) attempt('puzzle-a');
+    expect(await badge('jago_puzzle')).toMatchObject({ current: 3, target: 12, owned: false });
+    for (let i = 0; i < 3; i++) ['b', 'c', 'd'].forEach((id) => attempt(`puzzle-${id}`));
     expect((await badge('jago_puzzle')).owned).toBe(true);
   });
 
+  it('badge gambar membedakan level selesai dan 3 bintang', async () => {
+    sketch(3, 3, 2, 1, 0);
+    expect(await badge('pelukis_hebat')).toMatchObject({ current: 4, owned: false });
+    expect(await badge('kreatif_banget')).toMatchObject({ current: 2, owned: false });
+    sketch(3, 3, 3, 1, 1);
+    expect((await badge('pelukis_hebat')).owned).toBe(true);
+    expect((await badge('kreatif_banget')).owned).toBe(true);
+  });
+
   it('badge baru dikirim sekali dan tetap dimiliki', async () => {
-    db.tables.user_sketch_challenge_progress = [
-      { user_id: USER, level_id: 'bebek', high_stars: 2 },
-      { user_id: USER, level_id: 'kucing', high_stars: 0 },
-    ];
+    sketch(1, 1, 1, 1, 1);
     expect(await badges.takeNew(USER)).toEqual({ new_badges: ['pelukis_hebat'] });
     expect(await badges.takeNew(USER)).toEqual({ new_badges: [] });
-    db.tables.user_sketch_challenge_progress = [];
+    sketch();
     expect((await badge('pelukis_hebat')).owned).toBe(true);
   });
 
   it('dua pengecekan bersamaan tidak menggandakan popup', async () => {
-    db.tables.user_sketch_challenge_progress = [{ user_id: USER, level_id: 'bebek', high_stars: 1 }];
+    sketch(1, 1, 1, 1, 1);
     const results = await Promise.all([badges.takeNew(USER), badges.takeNew(USER)]);
     expect(results.flatMap((r) => r.new_badges)).toEqual(['pelukis_hebat']);
   });
 
   it('tetap berjalan sebelum migrasi dijalankan', async () => {
     db.missing.add('user_badges').add('user_mission_completions');
-    db.tables.user_sketch_challenge_progress = [{ user_id: USER, level_id: 'bebek', high_stars: 1 }];
+    sketch(1, 1, 1, 1, 1);
     expect((await badge('pelukis_hebat')).owned).toBe(true);
     expect(await badges.takeNew(USER)).toEqual({ new_badges: [] });
   });
@@ -132,15 +148,32 @@ describe('badge dan misi', () => {
       { id: 'm1', activity_type: 'explore', target_count: 2, sort_order: 1, is_active: true },
     ];
     vi.useFakeTimers({ toFake: ['Date'] });
-    for (let day = 1; day <= 5; day++) {
-      vi.setSystemTime(new Date(`2026-12-0${day}T03:00:00Z`));
+    for (let day = 1; day <= 20; day++) {
+      vi.setSystemTime(new Date(Date.UTC(2026, 11, day, 3)));
       await learning.incrementDailyMissionProgress(USER, 'explore');
       expect(db.tables.user_mission_progress![0]).toMatchObject({ progress_count: 1, status: 'in_progress' });
       await learning.incrementDailyMissionProgress(USER, 'explore');
       await learning.incrementDailyMissionProgress(USER, 'explore');
       expect(db.tables.user_mission_progress![0]).toMatchObject({ progress_count: 2, status: 'completed' });
-      expect(await badge('master_misi')).toMatchObject({ current: day, owned: day === 5 });
+      expect(await badge('master_misi')).toMatchObject({ current: day, owned: day === 20 });
     }
     expect(db.tables.user_mission_progress).toHaveLength(1);
+  });
+
+  it('misi satu game hanya maju dari game itu', async () => {
+    const mission = (id: string, activity_type: string, game_key: string | null, sort_order: number) =>
+      ({ id, activity_type, game_key, target_count: 5, sort_order, is_active: true });
+    db.tables.missions = [
+      mission('huruf', 'explore', 'object_recognition', 1),
+      mission('puzzle', 'explore', 'puzzle', 2),
+      mission('campur', 'mixed', null, 3),
+      mission('gambar', 'sketch_challenge', null, 4),
+    ];
+    const progress = () => Object.fromEntries(
+      db.tables.user_mission_progress!.map((r) => [r.mission_id, r.progress_count]));
+    await learning.incrementDailyMissionProgress(USER, 'explore', 'puzzle');
+    expect(progress()).toEqual({ puzzle: 1, campur: 1 });
+    await learning.incrementDailyMissionProgress(USER, 'sketch_challenge');
+    expect(progress()).toEqual({ puzzle: 1, campur: 2, gambar: 1 });
   });
 });
