@@ -21,13 +21,14 @@ describe('Cover History', () => {
   const from = (table: string) => {
     const filters: Array<[string, unknown]> = [];
     let patch: object | undefined;
-    const rows = () => (tables[table] ?? []).filter((r) => filters.every(([k, v]) => r[k] === v));
+    const rows = () => (tables[table] ?? []).filter((r) => filters.every(([k, v]) => (r[k] ?? null) === v));
     const query: any = {
       select: () => query,
       order: () => query,
       limit: () => query,
       update: (value: object) => { patch = value; return query; },
       eq: (key: string, value: unknown) => { filters.push([key, value]); return query; },
+      is: (key: string, value: unknown) => { filters.push([key, value]); return query; },
       maybeSingle: async () => ({ data: rows()[0] ?? null, error: null }),
       // oxlint-disable-next-line unicorn/no-thenable -- meniru query Supabase
       then: (resolve: (value: unknown) => void) => {
@@ -87,6 +88,30 @@ describe('Cover History', () => {
     const other = { ...user, id: 'anak-2' } as AuthUser;
     await expect(learning.saveSketchArtwork(other, SUBMISSION, png)).rejects.toThrow(NotFoundException);
     expect(uploads).toEqual([]);
+  });
+
+  it('riwayat yang dihapus tidak tampil lagi, tetapi datanya tetap ada', async () => {
+    await learning.hideHistoryItem(user, 'sketch_challenge', SUBMISSION);
+    let { items } = await learning.history(user, {} as HistoryQueryDto);
+    expect(items.map((i) => i.type)).toEqual(['story', 'explore']);
+
+    await learning.hideAllHistory(user);
+    ({ items } = await learning.history(user, {} as HistoryQueryDto));
+    expect(items).toEqual([]);
+    expect(tables.sketch_challenge_submissions[0]).toMatchObject({ stars_earned: 2, score_awarded: 15 });
+  });
+
+  it('tidak bisa menghapus riwayat anak lain', async () => {
+    const other = { ...user, id: 'anak-2' } as AuthUser;
+    await expect(learning.hideHistoryItem(other, 'story', 'cerita')).rejects.toThrow(NotFoundException);
+    await learning.hideAllHistory(other);
+    expect((await learning.history(user, {} as HistoryQueryDto)).items).toHaveLength(3);
+  });
+
+  it('jawaban salah tidak masuk riwayat', async () => {
+    tables.explore_attempts[0].is_correct = false;
+    const { items } = await learning.history(user, {} as HistoryQueryDto);
+    expect(items.map((i) => i.type)).not.toContain('explore');
   });
 
   it('riwayat tetap tampil saat storage bermasalah', async () => {

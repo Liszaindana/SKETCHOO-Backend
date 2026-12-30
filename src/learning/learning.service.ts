@@ -7,6 +7,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import type { AuthUser } from '../auth/auth.types.js';
+import { sumBestScores } from '../common/best-scores.js';
 import { displayNameOf } from '../common/display-name.js';
 import { ArtworkStorageService } from '../common/supabase/artwork-storage.service.js';
 import { SupabaseAdminService } from '../common/supabase/supabase-admin.service.js';
@@ -31,6 +32,13 @@ import {
 } from './mission-schedule.js';
 
 const EXPLORE_POINTS = 5;
+export const HISTORY_TABLES = {
+  sketch: 'sketch_submissions',
+  sketch_challenge: 'sketch_challenge_submissions',
+  explore: 'explore_attempts',
+  story: 'stories',
+} as const;
+export type HistoryType = keyof typeof HISTORY_TABLES;
 const MISSIONS_CACHE_TTL_MS = 60_000;
 const LEADERBOARD_CACHE_TTL_MS = 15_000;
 const EXPLORE_ACTIVITIES = [
@@ -102,7 +110,7 @@ export class LearningService {
       stories,
       completedMissions,
       missionPage,
-      points,
+      rewards,
       storiesCreated,
       sketchesCompleted,
     ] = await Promise.all([
@@ -114,14 +122,13 @@ export class LearningService {
       db.from('user_mission_progress').select('id', { count: 'exact', head: true })
         .eq('user_id', user.id).eq('status', 'completed').gte('updated_at', missionDayStart),
       this.listMissions(user, { limit: 3 }),
-      db.from('explore_attempts').select('points_awarded').eq('user_id', user.id).gt('points_awarded', 0),
+      this.rewards(user.id),
       this.countStories(user.id),
       this.countSketches(user.id),
     ]);
     this.throwOnError(attempts.error, 'dashboard-explore-count');
     this.throwOnError(stories.error, 'dashboard-story-count');
     this.throwOnError(completedMissions.error, 'dashboard-mission-count');
-    this.throwOnError(points.error, 'dashboard-points');
 
     const completedToday = sketchesToday + (attempts.count ?? 0) + (stories.count ?? 0);
     return {
@@ -138,7 +145,8 @@ export class LearningService {
       missions: missionPage.items,
       stats: {
         completed_missions: completedMissions.count ?? 0,
-        total_points: (points.data ?? []).reduce((sum, row) => sum + (row.points_awarded ?? 0), 0),
+        total_points: rewards.exp,
+        total_stars: rewards.stars,
         stories_created: storiesCreated,
         sketches_completed: sketchesCompleted,
       },
@@ -343,7 +351,7 @@ export class LearningService {
       storyCount,
       badgesUnlocked,
       completedMissions,
-      points,
+      rewards,
       todaySketch,
       todayExplore,
       todayStory,
@@ -353,17 +361,17 @@ export class LearningService {
       this.badges.countOwned(user.id),
       db.from('user_mission_progress').select('id', { count: 'exact', head: true })
         .eq('user_id', user.id).eq('status', 'completed').gte('updated_at', missionDayStart),
-      db.from('explore_attempts').select('points_awarded').eq('user_id', user.id).gt('points_awarded', 0),
+      this.rewards(user.id),
       this.countSketches(user.id, todayIso),
       this.countSince('explore_attempts', user.id, todayIso),
       this.countSince('stories', user.id, todayIso, 'completed'),
     ]);
     this.throwOnError(completedMissions.error, 'progress-mission-count');
-    this.throwOnError(points.error, 'progress-points');
     return {
       completed_activities_today: todaySketch + todayExplore + todayStory,
       completed_missions: completedMissions.count ?? 0,
-      total_points: (points.data ?? []).reduce((sum, row) => sum + (row.points_awarded ?? 0), 0),
+      total_points: rewards.exp,
+      total_stars: rewards.stars,
       sketches_completed: sketchCount,
       stories_created: storyCount,
       badges_unlocked: badgesUnlocked,
@@ -380,9 +388,31 @@ export class LearningService {
     return this.badges.takeNew(user.id);
   }
 
+  /** Menyembunyikan satu riwayat; bintang dan EXP tidak berubah. */
+  async hideHistoryItem(user: AuthUser, type: HistoryType, id: string) {
+    this.requireLearner(user);
+    const { data, error } = await this.supabase.getClient().from(HISTORY_TABLES[type])
+      .update({ hidden_at: new Date().toISOString() })
+      .eq('id', id).eq('user_id', user.id).select('id');
+    this.throwOnError(error, 'history-hide');
+    if (!data?.length) throw new NotFoundException('Riwayat tidak ditemukan.');
+    return { success: true };
+  }
+
+  /** Mengosongkan seluruh History milik user. */
+  async hideAllHistory(user: AuthUser) {
+    this.requireLearner(user);
+    const db = this.supabase.getClient();
+    const hidden_at = new Date().toISOString();
+    const results = await Promise.all(Object.values(HISTORY_TABLES).map((table) =>
+      db.from(table).update({ hidden_at }).eq('user_id', user.id).is('hidden_at', null)));
+    for (const { error } of results) this.throwOnError(error, 'history-hide-all');
+    return { success: true };
+  }
+
   private async historyPage(
     userId: string,
-    type: 'sketch' | 'sketch_challenge' | 'explore' | 'story',
+    type: HistoryType,
     limit: number,
     cursor?: HistoryCursor,
   ): Promise<HistoryItem[]> {
@@ -393,21 +423,22 @@ export class LearningService {
       explore: 'id, is_correct, points_awarded, created_at, question:explore_questions(prompt)',
       story: 'id, status, title, detected_object, image_url, created_at',
     } as const;
-    const table = type === 'sketch'
-      ? 'sketch_submissions'
-      : type === 'sketch_challenge'
-        ? 'sketch_challenge_submissions'
-        : type === 'explore'
-          ? 'explore_attempts'
-          : 'stories';
-    let request = (db as any).from(table)
-      .select(selects[type]).eq('user_id', userId)
-      .order('created_at', { ascending: false }).order('id', { ascending: false })
-      .limit(limit + 1);
-    if (cursor) {
-      request = request.or(`created_at.lt.${cursor.created_at},and(created_at.eq.${cursor.created_at},id.lt.${cursor.id})`);
-    }
-    const { data, error } = await request;
+    const load = (onlyVisible: boolean) => {
+      let request = (db as any).from(HISTORY_TABLES[type])
+        .select(selects[type]).eq('user_id', userId)
+        .order('created_at', { ascending: false }).order('id', { ascending: false })
+        .limit(limit + 1);
+      if (onlyVisible) request = request.is('hidden_at', null);
+      // Jawaban salah bukan karya.
+      if (type === 'explore') request = request.eq('is_correct', true);
+      if (cursor) {
+        request = request.or(`created_at.lt.${cursor.created_at},and(created_at.eq.${cursor.created_at},id.lt.${cursor.id})`);
+      }
+      return request;
+    };
+    let { data, error } = await load(true);
+    // Sebelum migrasi 202612300004, riwayat tetap harus tampil.
+    if (this.isMissingColumn(error, 'hidden_at')) ({ data, error } = await load(false));
     this.throwOnError(error, `history-${type}`);
     return (data ?? []).map((row: any): HistoryItem => {
       if (type === 'sketch') {
@@ -518,11 +549,11 @@ export class LearningService {
 
   /** Urutan level canonical; juga dipakai untuk fallback in-memory. */
   private static readonly SKETCH_LEVELS = [
-    { id: 'bebek',     level_number: 1, title: 'Bebek',     subtitle: '+20 Bintang' },
-    { id: 'kucing',    level_number: 2, title: 'Kucing',    subtitle: '+20 Bintang' },
-    { id: 'ikan',      level_number: 3, title: 'Ikan',      subtitle: '+20 Bintang' },
-    { id: 'kupu_kupu', level_number: 4, title: 'Kupu-Kupu', subtitle: '+20 Bintang' },
-    { id: 'kura_kura', level_number: 5, title: 'Kura-Kura', subtitle: '+20 Bintang' },
+    { id: 'bebek',     level_number: 1, title: 'Bebek',     subtitle: 'Sampai 20 EXP' },
+    { id: 'kucing',    level_number: 2, title: 'Kucing',    subtitle: 'Sampai 20 EXP' },
+    { id: 'ikan',      level_number: 3, title: 'Ikan',      subtitle: 'Sampai 20 EXP' },
+    { id: 'kupu_kupu', level_number: 4, title: 'Kupu-Kupu', subtitle: 'Sampai 20 EXP' },
+    { id: 'kura_kura', level_number: 5, title: 'Kura-Kura', subtitle: 'Sampai 20 EXP' },
   ] as const;
 
   async listSketchChallengeLevels(user: AuthUser) {
@@ -706,20 +737,20 @@ export class LearningService {
       }
     }
 
-    const [, totalStars] = await Promise.all([
-      attemptStars > 0
-        ? this.incrementDailyMissionProgress(user.id, 'sketch_challenge')
-        : Promise.resolve(),
-      this.totalLearningScore(user.id),
-    ]);
+    // Misi dicatat dulu supaya EXP-nya ikut terhitung.
+    if (attemptStars > 0) await this.incrementDailyMissionProgress(user.id, 'sketch_challenge');
+    const rewards = await this.rewards(user.id);
 
     return {
       success: true,
       // Dipakai aplikasi untuk mengirim gambarnya; null bila tidak tersimpan.
       submission_id: submissionResult.data?.id ?? null,
       stars_earned: attemptStars,
-      score_added: attemptScore,
-      total_stars: totalStars,
+      // Hanya kenaikan dari nilai terbaik sebelumnya.
+      score_added: newHighScore - prevHighScore,
+      best_stars: newHighStars,
+      total_stars: rewards.stars,
+      total_exp: rewards.exp,
       unlocked_level_id: nextLevel?.id ?? null,
       feedback_message: evaluation.feedback,
     };
@@ -956,29 +987,32 @@ export class LearningService {
     );
   }
 
-  private async totalLearningScore(userId: string): Promise<number> {
+  /**
+   * EXP: Sketch Challenge 10/15/20 untuk 1/2/3 bintang terbaik per level,
+   * Jelajah Cilik 5 per stage yang pernah dijawab benar, dan hadiah tiap misi
+   * selesai. Mengulang level tidak menambah EXP kecuali bintangnya naik.
+   * Bintang: nilai gambar terbaik (1-3) dari setiap level Sketch Challenge.
+   */
+  private async rewards(userId: string): Promise<{ exp: number; stars: number }> {
     const db = this.supabase.getClient();
-    const [explore, sketch] = await Promise.all([
-      db.from('explore_attempts').select('points_awarded').eq('user_id', userId).gt('points_awarded', 0),
-      db.from('sketch_challenge_submissions').select('score_awarded').eq('user_id', userId).gt('score_awarded', 0),
+    const [explore, missions, levels] = await Promise.all([
+      db.from('explore_attempts').select('question_id, points_awarded').eq('user_id', userId).gt('points_awarded', 0),
+      db.from('user_mission_completions').select('mission:missions(reward_points)').eq('user_id', userId),
+      db.from('user_sketch_challenge_progress').select('high_stars, high_score').eq('user_id', userId).gt('high_stars', 0),
     ]);
-
-    if (explore.error) {
-      this.logger.warn(`[SCORE] explore-read failed: ${explore.error.message}`);
-    }
-    if (sketch.error) {
-      this.logger.warn(`[SCORE] sketch-read failed: ${sketch.error.message}`);
+    for (const [source, result] of Object.entries({ explore, missions, levels })) {
+      if (result.error) this.logger.warn(`[REWARDS] ${source}-read failed: ${result.error.message}`);
     }
 
-    const exploreScore = (explore.data ?? []).reduce(
-      (sum, row) => sum + (row.points_awarded ?? 0),
-      0,
-    );
-    const sketchScore = (sketch.data ?? []).reduce(
-      (sum, row) => sum + (row.score_awarded ?? 0),
-      0,
-    );
-    return exploreScore + sketchScore;
+    const sum = (rows: any[] | null, value: (row: any) => number | null | undefined) =>
+      (rows ?? []).reduce<number>((total, row) => total + (value(row) ?? 0), 0);
+    return {
+      exp:
+        sumBestScores<any>(explore.data, (row) => row.question_id, (row) => row.points_awarded) +
+        sum(levels.data, (row) => row.high_score) +
+        sum(missions.data, (row) => row.mission?.reward_points),
+      stars: sum(levels.data, (row) => row.high_stars),
+    };
   }
 
   async exploreStages(user: AuthUser) {
@@ -1064,9 +1098,10 @@ export class LearningService {
 
     this.inFlightLeaderboard = (async () => {
       const db = this.supabase.getClient();
-      const [exploreRes, sketchRes, usersRes] = await Promise.all([
-        db.from('explore_attempts').select('user_id, points_awarded').gt('points_awarded', 0),
-        db.from('sketch_challenge_submissions').select('user_id, score_awarded').gt('score_awarded', 0),
+      const [exploreRes, sketchRes, missionRes, usersRes] = await Promise.all([
+        db.from('explore_attempts').select('user_id, question_id, points_awarded').gt('points_awarded', 0),
+        db.from('user_sketch_challenge_progress').select('user_id, high_score').gt('high_score', 0),
+        db.from('user_mission_completions').select('user_id, mission:missions(reward_points)'),
         db.auth.admin.listUsers({ page: 1, perPage: 200 }),
       ]);
 
@@ -1078,15 +1113,26 @@ export class LearningService {
       }
 
       const scoreMap = new Map<string, number>();
+      const countedQuestions = new Set<string>();
       for (const row of exploreRes.data ?? []) {
         const uid = row.user_id as string | null;
-        if (!uid) continue;
+        const question = `${uid}:${row.question_id}`;
+        if (!uid || countedQuestions.has(question)) continue;
+        countedQuestions.add(question);
         scoreMap.set(uid, (scoreMap.get(uid) ?? 0) + (row.points_awarded ?? 0));
       }
       for (const row of sketchRes.data ?? []) {
         const uid = row.user_id as string | null;
         if (!uid) continue;
-        scoreMap.set(uid, (scoreMap.get(uid) ?? 0) + (row.score_awarded ?? 0));
+        scoreMap.set(uid, (scoreMap.get(uid) ?? 0) + (row.high_score ?? 0));
+      }
+
+      if (missionRes.error) {
+        this.logger.warn(`[LEADERBOARD] mission-read failed: ${missionRes.error.message}`);
+      }
+      for (const row of (missionRes.data ?? []) as any[]) {
+        const uid = row.user_id as string;
+        scoreMap.set(uid, (scoreMap.get(uid) ?? 0) + (row.mission?.reward_points ?? 0));
       }
 
       const profileMap = new Map<string, { name: string; avatar: string | null }>();
@@ -1117,7 +1163,7 @@ export class LearningService {
         profileMap,
         expiresAt: Date.now() + LEADERBOARD_CACHE_TTL_MS,
       };
-      if (!exploreRes.error && !sketchRes.error && !usersRes.error) {
+      if (!exploreRes.error && !sketchRes.error && !missionRes.error && !usersRes.error) {
         this.leaderboardCache = snapshot;
       }
       return snapshot;

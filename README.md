@@ -24,7 +24,7 @@ NestJS menyerahkan pengelolaan kata sandi dan sesi kepada Supabase Auth. Rute ya
 - `POST /api/v1/auth/forgot-password`
 - `POST /api/v1/auth/verify-reset-code`
 - `POST /api/v1/auth/reset-password`
-- `GET` dan `PATCH /api/v1/users/me`
+- `GET` dan `PATCH /api/v1/users/me` (nama unik; 409 `NAME_TAKEN` bila sudah dipakai)
 - `POST /api/v1/users/me/password` (ganti password; membalas token baru)
 
 Saat konfirmasi email aktif di Supabase, `register` membalas `requires_email_confirmation: true` tanpa sesi, dan `login` menolak akun yang belum diverifikasi dengan `403 EMAIL_NOT_CONFIRMED`. `resend-verification` mengirim ulang tautan verifikasi dan sengaja membalas pesan generik agar status akun tidak bocor. Atur `SUPABASE_CONFIRM_REDIRECT_URL` untuk tujuan redirect setelah tautan verifikasi diklik.
@@ -101,6 +101,7 @@ Endpoint berikut memerlukan Bearer token untuk akun pembelajar:
 - `GET /api/v1/stories` dan `GET /api/v1/stories/:story_id`
 - `POST /api/v1/sketch-challenge/submissions/:submission_id/artwork` (PNG, untuk cover History)
 - `GET /api/v1/history` dan `GET /api/v1/progress/summary`
+- `DELETE /api/v1/history` dan `DELETE /api/v1/history/:type/:item_id` (menyembunyikan riwayat; EXP dan bintang tetap)
 
 Data misi, template, soal, kiriman, dan cerita dibaca dari tabel Supabase; daftar akan kosong jika datanya belum dimasukkan. `GET /api/v1/missions` menampilkan **4 misi harian**: daftar misi aktif diurutkan berdasarkan `sort_order` lalu dipecah per 4 misi, dan set yang tampil dipilih dari tanggal sehingga berganti setiap hari serta berulang setelah semua set terpakai (contoh: 12 misi = 3 set = ulang tiap 3 hari). Batas hari memakai zona `Asia/Jakarta`. Progres hanya dihitung bila `user_mission_progress.updated_at` jatuh pada hari berjalan, jadi reset harian tidak butuh cron atau penghapusan data; penulis progres wajib memperbarui `updated_at` dan mengulang `progress_count`/`status` bila baris berasal dari hari sebelumnya. Misi yang aktif ada di `supabase/migrations/202612290004_missions_match_games.sql` (16 misi; `game_key` membatasi progres ke satu game Explore). Seed awalnya ada di `202610260001_seed_missions.sql` (idempoten). Jawaban benar soal Explore tidak disertakan saat mengambil soal dan poin dihitung server saat jawaban dikirim. Upload gambar untuk Sketch Challenge dan pembuatan cerita dengan AI belum tersedia karena integrasi Storage dan layanan AI belum dibuat.
 

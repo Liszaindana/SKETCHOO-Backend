@@ -1,8 +1,10 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Param,
+  ParseEnumPipe,
   ParseUUIDPipe,
   Post,
   Query,
@@ -26,7 +28,11 @@ import {
   SketchTemplateQueryDto,
   SubmitExploreAttemptDto,
 } from './dto/learner-query.dto.js';
-import { LearningService } from './learning.service.js';
+import { HISTORY_TABLES, LearningService, type HistoryType } from './learning.service.js';
+
+const HISTORY_TYPES = Object.fromEntries(
+  Object.keys(HISTORY_TABLES).map((type) => [type, type]),
+) as Record<HistoryType, HistoryType>;
 
 @Controller()
 @UseGuards(SupabaseAuthGuard)
@@ -139,6 +145,20 @@ export class LearningController {
   @Get('history')
   history(@CurrentUser() user: AuthUser, @Query() query: HistoryQueryDto) {
     return this.learning.history(user, query);
+  }
+
+  @Delete('history')
+  hideAllHistory(@CurrentUser() user: AuthUser) {
+    return this.learning.hideAllHistory(user);
+  }
+
+  @Delete('history/:type/:item_id')
+  hideHistoryItem(
+    @CurrentUser() user: AuthUser,
+    @Param('type', new ParseEnumPipe(HISTORY_TYPES)) type: HistoryType,
+    @Param('item_id', ParseUUIDPipe) itemId: string,
+  ) {
+    return this.learning.hideHistoryItem(user, type, itemId);
   }
 
   @Get('progress/summary')

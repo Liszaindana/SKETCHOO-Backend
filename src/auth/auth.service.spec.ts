@@ -152,3 +152,109 @@ describe('AuthService.changePassword', () => {
     expect(service.toPublicUser(user).name).toBe('Arka');
   });
 });
+
+describe('AuthService nama unik', () => {
+  /** Tabel usernames tiruan yang meniru primary key dan unique(user_id). */
+  function setup(rows: Array<{ name_key: string; user_id: string }>, missingTable = false) {
+    const missing = missingTable ? { code: 'PGRST205', message: 'tidak ada' } : null;
+    const find = (column: 'name_key' | 'user_id', value: string) =>
+      rows.find((row) => row[column] === value) ?? null;
+    const updateUserById = vi.fn(async (id: string, input: any) => ({
+      data: { user: { ...makeUser(), id, user_metadata: input.user_metadata } },
+      error: null,
+    }));
+    const admin = {
+      auth: { admin: { updateUserById } },
+      from: () => ({
+        select: () => ({
+          eq: (column: 'name_key' | 'user_id', value: string) => ({
+            maybeSingle: async () => ({ data: missing ? null : find(column, value), error: missing }),
+          }),
+        }),
+        upsert: async (row: { name_key: string; user_id: string }) => {
+          if (missing) return { error: missing };
+          const owner = find('name_key', row.name_key);
+          if (owner && owner.user_id !== row.user_id) return { error: { code: '23505' } };
+          const own = find('user_id', row.user_id);
+          if (own) own.name_key = row.name_key;
+          else rows.push({ ...row });
+          return { error: null };
+        },
+        update: (value: { name_key: string }) => ({
+          eq: async (_: string, id: string) => {
+            find('user_id', id)!.name_key = value.name_key;
+            return { error: null };
+          },
+        }),
+      }),
+    };
+    const service = new AuthService(new ConfigService({
+      SUPABASE_URL: 'https://example.supabase.co',
+      SUPABASE_ANON_KEY: 'anon-key',
+    }));
+    const newUser = (id: string, metadata: Record<string, unknown>) =>
+      ({ ...makeUser(), id, identities: [{}], user_metadata: metadata }) as unknown as User;
+    const signUp = vi.fn(async (input: any) => ({
+      data: { user: newUser('baru', input.options.data), session: null }, error: null,
+    }));
+    const signInWithIdToken = vi.fn(async () => ({
+      data: {
+        user: newUser('google', { name: 'Pasya' }),
+        session: { access_token: 'a', refresh_token: 'r', expires_in: 1 },
+      },
+      error: null,
+    }));
+    vi.spyOn(service as any, 'adminClient').mockReturnValue(admin);
+    vi.spyOn(service as any, 'publicClient').mockReturnValue({ auth: { signUp, signInWithIdToken } });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockReset();
+    return { service, rows, signUp, fetchSpy, updateUserById, newUser };
+  }
+  const pasya = () => [{ name_key: 'pasya', user_id: 'lama' }];
+  const form = { email: 'baru@sekolah.id', password: 'Baru1234' };
+
+  it('menolak daftar dengan nama yang sudah dipakai, apa pun besar hurufnya', async () => {
+    const { service, signUp } = setup(pasya());
+    await expect(service.register({ ...form, name: ' PASYA ' })).rejects.toMatchObject({
+      status: 409, response: { code: 'NAME_TAKEN' },
+    });
+    expect(signUp).not.toHaveBeenCalled();
+  });
+
+  it('mencatat nama saat daftar', async () => {
+    const { service, rows } = setup(pasya());
+    await service.register({ ...form, name: 'Budi' });
+    expect(rows).toContainEqual({ name_key: 'budi', user_id: 'baru' });
+  });
+
+  it('login Google tetap jalan dan mendapat nama bernomor', async () => {
+    const { service, rows } = setup(pasya());
+    const result = await service.loginWithGoogle({ id_token: 't' });
+    expect(result.user?.name).toBe('Pasya 2');
+    expect(rows).toContainEqual({ name_key: 'pasya 2', user_id: 'google' });
+  });
+
+  it('ganti nama ditolak bila milik orang lain, boleh bila milik sendiri', async () => {
+    const { service, rows, fetchSpy, newUser } = setup([...pasya(), { name_key: 'budi', user_id: 'aku' }]);
+    const me = newUser('aku', { name: 'budi' });
+    await expect(service.updateProfile(me, 't', { name: 'Pasya' })).rejects.toMatchObject({ status: 409 });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    fetchSpy.mockResolvedValue(new Response(JSON.stringify({ ...me, user_metadata: { display_name: 'BUDI' } })));
+    await expect(service.updateProfile(me, 't', { name: 'BUDI' })).resolves.toMatchObject({ name: 'BUDI' });
+    expect(rows).toHaveLength(2);
+  });
+
+  it('nama lama kembali bila penyimpanan profil gagal', async () => {
+    const { service, rows, fetchSpy, newUser } = setup([{ name_key: 'budi', user_id: 'aku' }]);
+    fetchSpy.mockResolvedValue(new Response('{}', { status: 500 }));
+    await expect(service.updateProfile(newUser('aku', {}), 't', { name: 'Citra' })).rejects.toThrow();
+    expect(rows).toEqual([{ name_key: 'budi', user_id: 'aku' }]);
+  });
+
+  it('pendaftaran tetap jalan sebelum migrasi dijalankan', async () => {
+    const { service } = setup([], true);
+    await expect(service.register({ ...form, name: 'Budi' })).resolves.toMatchObject({
+      user: { name: 'Budi' },
+    });
+  });
+});

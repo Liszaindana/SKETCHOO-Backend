@@ -1,3 +1,4 @@
+import { sumBestScores } from '../common/best-scores.js';
 import {
   ConflictException,
   ForbiddenException,
@@ -123,11 +124,11 @@ export class AdminFoundationService {
     if (linkedUserId) {
       const [exploreRes, sketchRes, storyRes] = await Promise.all([
         db.from('explore_attempts')
-          .select('points_awarded, created_at')
+          .select('question_id, points_awarded, created_at')
           .eq('user_id', linkedUserId)
           .order('created_at', { ascending: false }),
         db.from('sketch_challenge_submissions')
-          .select('score_awarded, stars_earned, created_at')
+          .select('level_id, score_awarded, stars_earned, created_at')
           .eq('user_id', linkedUserId)
           .order('created_at', { ascending: false }),
         db.from('stories')
@@ -144,8 +145,8 @@ export class AdminFoundationService {
       submittedSketches += sketchRows.filter((row) => (row.stars_earned ?? 0) > 0).length;
       generatedStories += storyRows.length;
       totalPoints +=
-        exploreRows.reduce((sum, row) => sum + (row.points_awarded ?? 0), 0) +
-        sketchRows.reduce((sum, row) => sum + (row.score_awarded ?? 0), 0);
+        sumBestScores<any>(exploreRows, (row) => row.question_id, (row) => row.points_awarded) +
+        sumBestScores<any>(sketchRows, (row) => row.level_id, (row) => row.score_awarded);
 
       const candidates = [
         lastActivityAt,

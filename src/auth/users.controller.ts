@@ -29,11 +29,12 @@ export class UsersController {
 
   @Patch()
   async updateMe(
+    @CurrentUser() user: AuthUser,
     @Body() body: UpdateProfileDto,
     @Req() request: AuthenticatedRequest,
   ) {
     return {
-      user: await this.authService.updateProfile(request.accessToken!, body),
+      user: await this.authService.updateProfile(user, request.accessToken!, body),
     };
   }
 

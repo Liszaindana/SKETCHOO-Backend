@@ -16,6 +16,7 @@ import nodemailer, { type Transporter } from 'nodemailer';
 import { createClient, type SupabaseClient, type User } from '@supabase/supabase-js';
 import { displayNameOf } from '../common/display-name.js';
 import type { UpdateProfileDto } from './dto/update-profile.dto.js';
+import { UsernameRegistry } from './username-registry.js';
 
 const RESET_TOKEN_TTL_SECONDS = 300;
 const RESET_CODE_TTL_SECONDS = 600;
@@ -32,13 +33,19 @@ export class AuthService {
   private readonly userCache = new Map<string, { user: User; expiresAt: number }>();
   private readonly inFlightUserLookups = new Map<string, Promise<User>>();
 
+  private readonly usernames = new UsernameRegistry(() => this.adminClient());
+
   constructor(private readonly config: ConfigService) {}
 
   async register(input: { name: string; email: string; password: string }) {
+    const name = input.name.trim();
+    if (!name) throw new BadRequestException('Nama wajib diisi.');
+    if (await this.usernames.isTaken(name)) this.throwNameTaken();
+
     const { data, error } = await this.publicClient().auth.signUp({
       email: this.normalizeEmail(input.email),
       password: input.password,
-      options: { data: { name: input.name.trim() } },
+      options: { data: { name, display_name: name } },
     });
 
     if (error) {
@@ -58,7 +65,7 @@ export class AuthService {
     }
 
     return {
-      user: this.toPublicUser(data.user),
+      user: this.toPublicUser(data.user ? await this.ensureUsername(data.user) : null),
       requires_email_confirmation: !data.session,
       access_token: data.session?.access_token ?? null,
       message: data.session
@@ -131,7 +138,7 @@ export class AuthService {
     const totalDuration = Math.round(performance.now() - startedAt);
     this.logger.log(`[AUTH] login total duration=${totalDuration}ms response status=200`);
     return {
-      user: this.toPublicUser(data.user),
+      user: this.toPublicUser(await this.ensureUsername(data.user)),
       access_token: data.session.access_token,
       token_type: 'Bearer',
       expires_in: data.session.expires_in,
@@ -171,7 +178,7 @@ export class AuthService {
     this.assertPortalAccess(data.user, input.portal);
 
     return {
-      user: this.toPublicUser(data.user),
+      user: this.toPublicUser(await this.ensureUsername(data.user)),
       access_token: data.session.access_token,
       token_type: 'Bearer',
       expires_in: data.session.expires_in,
@@ -258,7 +265,53 @@ export class AuthService {
     return data.user;
   }
 
-  async updateProfile(accessToken: string, input: UpdateProfileDto) {
+  private throwNameTaken(): never {
+    throw new ConflictException({
+      code: 'NAME_TAKEN',
+      message: 'Nama itu sudah dipakai. Coba nama lain, ya.',
+    });
+  }
+
+  /**
+   * Memberi nama unik pada akun yang belum terdaftar namanya, misalnya login
+   * Google pertama. Gagal di sini tidak boleh menggagalkan login.
+   */
+  private async ensureUsername(user: User): Promise<User> {
+    try {
+      if ((await this.usernames.keyOf(user.id)) !== null) return user;
+      const base = displayNameOf(user.user_metadata) ?? user.email?.split('@')[0] ?? 'Teman';
+      const name = await this.usernames.claimAvailable(user.id, base);
+      if (user.user_metadata?.display_name === name) return user;
+      const { data, error } = await this.adminClient().auth.admin.updateUserById(user.id, {
+        user_metadata: { ...user.user_metadata, display_name: name },
+      });
+      if (error) {
+        await this.usernames.restore(user.id, null);
+        throw error;
+      }
+      return data.user;
+    } catch (error) {
+      this.logger.warn(`username setup failed: ${error instanceof Error ? error.message : 'unknown'}`);
+      return user;
+    }
+  }
+
+  async updateProfile(user: User, accessToken: string, input: UpdateProfileDto) {
+    const name = input.name?.trim();
+    if (name === '') throw new BadRequestException('Nama wajib diisi.');
+    if (name === undefined) return this.saveProfile(accessToken, input);
+
+    const previousKey = await this.usernames.keyOf(user.id);
+    if (!(await this.usernames.claim(user.id, name))) this.throwNameTaken();
+    try {
+      return await this.saveProfile(accessToken, input);
+    } catch (error) {
+      await this.usernames.restore(user.id, previousKey);
+      throw error;
+    }
+  }
+
+  private async saveProfile(accessToken: string, input: UpdateProfileDto) {
     const dataToUpdate: Record<string, unknown> = {};
     if (input.name !== undefined) {
       dataToUpdate.name = input.name.trim();
@@ -333,10 +386,6 @@ export class AuthService {
       access_token: session.access_token,
       refresh_token: session.refresh_token,
     };
-  }
-
-  async updateName(accessToken: string, name: string) {
-    return this.updateProfile(accessToken, { name });
   }
 
   async forgotPassword(email: string) {
