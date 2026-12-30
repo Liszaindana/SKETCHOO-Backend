@@ -25,6 +25,7 @@ NestJS menyerahkan pengelolaan kata sandi dan sesi kepada Supabase Auth. Rute ya
 - `POST /api/v1/auth/verify-reset-code`
 - `POST /api/v1/auth/reset-password`
 - `GET` dan `PATCH /api/v1/users/me`
+- `POST /api/v1/users/me/password` (ganti password; membalas token baru)
 
 Saat konfirmasi email aktif di Supabase, `register` membalas `requires_email_confirmation: true` tanpa sesi, dan `login` menolak akun yang belum diverifikasi dengan `403 EMAIL_NOT_CONFIRMED`. `resend-verification` mengirim ulang tautan verifikasi dan sengaja membalas pesan generik agar status akun tidak bocor. Atur `SUPABASE_CONFIRM_REDIRECT_URL` untuk tujuan redirect setelah tautan verifikasi diklik.
 

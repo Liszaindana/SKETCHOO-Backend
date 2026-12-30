@@ -14,6 +14,7 @@ import { ConfigService } from '@nestjs/config';
 import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import nodemailer, { type Transporter } from 'nodemailer';
 import { createClient, type SupabaseClient, type User } from '@supabase/supabase-js';
+import { displayNameOf } from '../common/display-name.js';
 import type { UpdateProfileDto } from './dto/update-profile.dto.js';
 
 const RESET_TOKEN_TTL_SECONDS = 300;
@@ -259,7 +260,10 @@ export class AuthService {
 
   async updateProfile(accessToken: string, input: UpdateProfileDto) {
     const dataToUpdate: Record<string, unknown> = {};
-    if (input.name !== undefined) dataToUpdate.name = input.name.trim();
+    if (input.name !== undefined) {
+      dataToUpdate.name = input.name.trim();
+      dataToUpdate.display_name = input.name.trim();
+    }
     if (input.avatar !== undefined) dataToUpdate.avatar = input.avatar.trim();
 
     const response = await this.authRequest('/user', accessToken, {
@@ -276,6 +280,59 @@ export class AuthService {
     const user = (await response.json()) as User;
     this.setUserCache(this.hashToken(accessToken), accessToken, user);
     return this.toPublicUser(user);
+  }
+
+  /**
+   * Mengganti password setelah password lama terbukti benar. Perangkat lain
+   * dikeluarkan oleh Supabase; pemanggil memakai token baru yang dikembalikan.
+   */
+  async changePassword(user: User, accessToken: string, currentPassword: string, newPassword: string) {
+    const { data, error } = await this.publicClient().auth.signInWithPassword({
+      email: user.email ?? '',
+      password: currentPassword,
+    });
+    if (error?.status === 429) {
+      throw new HttpException('Terlalu banyak percobaan. Coba lagi nanti.', HttpStatus.TOO_MANY_REQUESTS);
+    }
+    if (error?.status && error.status >= 500) {
+      throw new ServiceUnavailableException('Layanan autentikasi sedang tidak tersedia.');
+    }
+    if (error || !data.session) {
+      const providers = user.app_metadata?.providers;
+      if (Array.isArray(providers) && !providers.includes('email')) {
+        throw new BadRequestException({
+          code: 'PASSWORD_NOT_SET',
+          message: 'Akun ini masuk lewat Google. Untuk membuat password, keluar lalu pilih Lupa Password.',
+        });
+      }
+      // Bukan 401: aplikasi menganggap 401 sebagai sesi yang habis.
+      throw new BadRequestException({
+        code: 'CURRENT_PASSWORD_INVALID',
+        message: 'Password lama salah.',
+      });
+    }
+    if (currentPassword === newPassword) {
+      throw new BadRequestException('Password baru harus berbeda dari password lama.');
+    }
+
+    const session = data.session;
+    const response = await this.authRequest('/user', session.access_token, {
+      method: 'PUT',
+      body: JSON.stringify({ password: newPassword }),
+    });
+    if (!response.ok) {
+      const body = (await response.json().catch(() => ({}))) as { error_code?: string; msg?: string };
+      this.throwProviderError(
+        { status: response.status, code: body.error_code, message: body.msg },
+        'password-change',
+      );
+    }
+    this.evictUserCache(accessToken);
+    return {
+      message: 'Password berhasil diganti.',
+      access_token: session.access_token,
+      refresh_token: session.refresh_token,
+    };
   }
 
   async updateName(accessToken: string, name: string) {
@@ -525,7 +582,7 @@ export class AuthService {
 
   toPublicUser(user: User | null) {
     if (!user) throw new ServiceUnavailableException('Supabase tidak mengembalikan data user.');
-    const name = user.user_metadata?.name ?? user.user_metadata?.full_name ?? null;
+    const name = displayNameOf(user.user_metadata);
     const avatar = user.user_metadata?.avatar ?? user.user_metadata?.avatar_url ?? null;
     return {
       id: user.id,

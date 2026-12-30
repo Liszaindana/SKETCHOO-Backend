@@ -100,3 +100,55 @@ describe('AuthService.assertPortalAccess', () => {
     fetchSpy.mockRestore();
   });
 });
+
+describe('AuthService.changePassword', () => {
+  function setup(signIn: unknown, provider: Response = new Response('{}', { status: 200 })) {
+    const service = new AuthService(new ConfigService({
+      SUPABASE_URL: 'https://example.supabase.co',
+      SUPABASE_ANON_KEY: 'anon-key',
+    }));
+    vi.spyOn(service as any, 'publicClient').mockReturnValue({
+      auth: { signInWithPassword: vi.fn().mockResolvedValue(signIn) },
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockReset().mockResolvedValue(provider);
+    return { service, fetchSpy };
+  }
+  const session = { access_token: 'baru', refresh_token: 'segar' };
+  const signedIn = { data: { session }, error: null };
+  const rejected = { data: { session: null }, error: { status: 400, code: 'invalid_credentials' } };
+
+  it('mengganti password memakai sesi baru dan mengembalikan tokennya', async () => {
+    const { service, fetchSpy } = setup(signedIn);
+    const result = await service.changePassword(makeUser(), 'lama', 'Lama1234', 'Baru1234');
+    expect(result).toMatchObject(session);
+    const [url, init] = fetchSpy.mock.calls[0];
+    expect(url).toBe('https://example.supabase.co/auth/v1/user');
+    expect(init?.headers).toMatchObject({ Authorization: 'Bearer baru' });
+    expect(init?.body).toBe(JSON.stringify({ password: 'Baru1234' }));
+  });
+
+  it('tidak mengubah apa pun bila password lama salah', async () => {
+    const { service, fetchSpy } = setup(rejected);
+    await expect(service.changePassword(makeUser(), 't', 'Salah123', 'Baru1234'))
+      .rejects.toThrow('Password lama salah.');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('menjelaskan akun Google yang belum punya password', async () => {
+    const { service } = setup(rejected);
+    const user = { ...makeUser(), app_metadata: { providers: ['google'] } } as User;
+    await expect(service.changePassword(user, 't', 'Apa12345', 'Baru1234')).rejects.toThrow(/Google/);
+  });
+
+  it('menolak password baru yang sama', async () => {
+    const { service, fetchSpy } = setup(signedIn);
+    await expect(service.changePassword(makeUser(), 't', 'Sama1234', 'Sama1234')).rejects.toThrow(/berbeda/);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('nama dari Profil tidak ditimpa nama Google', () => {
+    const { service } = setup(signedIn);
+    const user = { ...makeUser(), user_metadata: { name: 'Nama Google', display_name: 'Arka' } } as User;
+    expect(service.toPublicUser(user).name).toBe('Arka');
+  });
+});

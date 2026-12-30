@@ -7,6 +7,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import type { AuthUser } from '../auth/auth.types.js';
+import { displayNameOf } from '../common/display-name.js';
 import { ArtworkStorageService } from '../common/supabase/artwork-storage.service.js';
 import { SupabaseAdminService } from '../common/supabase/supabase-admin.service.js';
 import type {
@@ -506,7 +507,7 @@ export class LearningService {
   }
 
   private displayName(user: AuthUser) {
-    const name = user.user_metadata?.name ?? user.user_metadata?.full_name;
+    const name = displayNameOf(user.user_metadata);
     if (typeof name === 'string' && name.trim()) return name.trim();
     return user.email?.split('@')[0] ?? 'Teman';
   }
@@ -811,7 +812,7 @@ export class LearningService {
 
       if (membership?.user_id) {
         const adminUser = await this.supabase.getClient().auth.admin.getUserById(membership.user_id);
-        const metaName = adminUser.data?.user?.user_metadata?.name;
+        const metaName = displayNameOf(adminUser.data?.user?.user_metadata);
         if (metaName) teacherName = metaName;
       }
     } catch {
@@ -1092,7 +1093,7 @@ export class LearningService {
       for (const authUser of usersRes.data?.users ?? []) {
         const role = authUser.app_metadata?.role as string | undefined;
         if (role === 'admin' || role === 'superadmin') continue;
-        const metaName = authUser.user_metadata?.name;
+        const metaName = displayNameOf(authUser.user_metadata);
         const name =
           typeof metaName === 'string' && metaName.trim().length > 0
             ? metaName.trim()

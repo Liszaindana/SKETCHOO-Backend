@@ -2,14 +2,19 @@ import {
   Body,
   Controller,
   Get,
+  HttpCode,
+  HttpStatus,
   Patch,
+  Post,
   Req,
   UseGuards,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { CurrentUser } from './current-user.decorator.js';
 import { SupabaseAuthGuard } from './auth.guard.js';
 import { AuthService } from './auth.service.js';
 import type { AuthenticatedRequest, AuthUser } from './auth.types.js';
+import { ChangePasswordDto } from './dto/change-password.dto.js';
 import { UpdateProfileDto } from './dto/update-profile.dto.js';
 
 @Controller('users/me')
@@ -30,5 +35,21 @@ export class UsersController {
     return {
       user: await this.authService.updateProfile(request.accessToken!, body),
     };
+  }
+
+  @Post('password')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
+  changePassword(
+    @CurrentUser() user: AuthUser,
+    @Body() body: ChangePasswordDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.authService.changePassword(
+      user,
+      request.accessToken!,
+      body.current_password,
+      body.new_password,
+    );
   }
 }

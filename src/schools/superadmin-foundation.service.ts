@@ -1,3 +1,4 @@
+import { displayNameOf } from '../common/display-name.js';
 import {
   ConflictException,
   Injectable,
@@ -103,7 +104,7 @@ export class SuperadminFoundationService {
     const enriched = items.map((item) => ({
       ...item,
       email: userMap.get(item.user_id)?.email ?? null,
-      name: userMap.get(item.user_id)?.user_metadata?.name ?? null,
+      name: displayNameOf(userMap.get(item.user_id)?.user_metadata),
     }));
     return { items: enriched, next_cursor: hasMore ? items.at(-1)?.id ?? null : null };
   }
