@@ -176,4 +176,15 @@ describe('badge dan misi', () => {
     await learning.incrementDailyMissionProgress(USER, 'sketch_challenge');
     expect(progress()).toEqual({ puzzle: 1, campur: 2, gambar: 1 });
   });
+
+  it('tidak melakukan N+1 query saat menghitung semua badge', async () => {
+    const fromSpy = vi.spyOn(db, 'from');
+    attempt('huruf-a');
+    attempt('puzzle-a');
+    fromSpy.mockClear();
+
+    await badges.list(USER);
+    // 1 user_badges + 1 sketch_progress + 1 stories + 1 mission_completions + 1 explore_questions + 1 explore_attempts
+    expect(fromSpy).toHaveBeenCalledTimes(6);
+  });
 });

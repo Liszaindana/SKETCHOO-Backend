@@ -24,6 +24,8 @@ import {
 
 /** URL FastAPI ML service */
 const ML_SERVICE_URL = process.env['ML_SERVICE_URL'] ?? 'http://localhost:8000';
+const ML_PREDICT_TIMEOUT_MS = 4_000;
+const ML_UNAVAILABLE_COOLDOWN_MS = 60_000;
 const ML_CONFIDENCE_THRESHOLD = 0.4;
 const UNRECOGNIZED_LABELS = new Set([
   '',
@@ -46,6 +48,7 @@ interface MlPredictPayload {
 @Injectable()
 export class SketchToStoryService {
   private readonly logger = new Logger(SketchToStoryService.name);
+  private mlUnavailableUntil = 0;
 
   constructor(
     private readonly supabase: SupabaseAdminService,
@@ -296,9 +299,12 @@ export class SketchToStoryService {
   } | null> {
     const mlBaseUrl = (process.env['ML_SERVICE_URL'] ?? ML_SERVICE_URL).trim();
     if (!mlBaseUrl) return null;
+    if (Date.now() < this.mlUnavailableUntil) return null;
 
     const secret = process.env['ML_CALLBACK_SECRET'] ?? '';
     const url = `${mlBaseUrl.replace(/\/$/, '')}/predict`;
+    const timeoutMs = Number(process.env['ML_PREDICT_TIMEOUT_MS'] ?? ML_PREDICT_TIMEOUT_MS);
+    const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : ML_PREDICT_TIMEOUT_MS;
 
     try {
       const body = this._buildMultipartBody(file);
@@ -309,15 +315,19 @@ export class SketchToStoryService {
           'x-internal-secret': secret,
         },
         body: new Uint8Array(body.buffer),
-        signal: AbortSignal.timeout(10_000),
+        signal: AbortSignal.timeout(effectiveTimeout),
       });
 
       if (!response.ok) {
+        if (response.status >= 500) {
+          this.mlUnavailableUntil = Date.now() + ML_UNAVAILABLE_COOLDOWN_MS;
+        }
         this.logger.warn(`[sketch-to-story] ML predict HTTP ${response.status}`);
         return null;
       }
 
       const data = (await response.json()) as MlPredictPayload;
+      this.mlUnavailableUntil = 0;
       const rawObject = (data.detected_object ?? data.label ?? '').trim();
 
       if (UNRECOGNIZED_LABELS.has(rawObject.toLowerCase())) {
@@ -342,6 +352,7 @@ export class SketchToStoryService {
         scenes: Array.isArray(data.scenes) ? data.scenes : undefined,
       };
     } catch (err) {
+      this.mlUnavailableUntil = Date.now() + ML_UNAVAILABLE_COOLDOWN_MS;
       this.logger.warn(`[sketch-to-story] ML predict tidak terjangkau: ${err}`);
       return null;
     }

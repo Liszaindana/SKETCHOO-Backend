@@ -29,6 +29,8 @@ import {
 } from './mission-schedule.js';
 
 const EXPLORE_POINTS = 5;
+const MISSIONS_CACHE_TTL_MS = 60_000;
+const LEADERBOARD_CACHE_TTL_MS = 15_000;
 const EXPLORE_ACTIVITIES = [
   {
     key: 'object_recognition',
@@ -66,6 +68,17 @@ type HistoryItem = {
 @Injectable()
 export class LearningService {
   private readonly logger = new Logger(LearningService.name);
+  private missionsCache?: { rows: any[]; expiresAt: number };
+  private inFlightMissions?: Promise<any[]>;
+  private leaderboardCache?: {
+    scores: Array<[string, number]>;
+    profileMap: Map<string, { name: string; avatar: string | null }>;
+    expiresAt: number;
+  };
+  private inFlightLeaderboard?: Promise<{
+    scores: Array<[string, number]>;
+    profileMap: Map<string, { name: string; avatar: string | null }>;
+  }>;
 
   constructor(
     private readonly supabase: SupabaseAdminService,
@@ -79,18 +92,28 @@ export class LearningService {
     const todayIso = today.toISOString();
     const missionDayStart = missionDayStartIso(missionDate());
     const db = this.supabase.getClient();
-    const [sketchesToday, attempts, stories, completedMissions, missionPage, points] =
-      await Promise.all([
-        this.countSketches(user.id, todayIso),
-        db.from('explore_attempts').select('id', { count: 'exact', head: true })
-          .eq('user_id', user.id).gte('created_at', todayIso),
-        db.from('stories').select('id', { count: 'exact', head: true })
-          .eq('user_id', user.id).eq('status', 'completed').gte('created_at', todayIso),
-        db.from('user_mission_progress').select('id', { count: 'exact', head: true })
-          .eq('user_id', user.id).eq('status', 'completed').gte('updated_at', missionDayStart),
-        this.listMissions(user, { limit: 3 }),
-        db.from('explore_attempts').select('points_awarded').eq('user_id', user.id),
-      ]);
+    const [
+      sketchesToday,
+      attempts,
+      stories,
+      completedMissions,
+      missionPage,
+      points,
+      storiesCreated,
+      sketchesCompleted,
+    ] = await Promise.all([
+      this.countSketches(user.id, todayIso),
+      db.from('explore_attempts').select('id', { count: 'exact', head: true })
+        .eq('user_id', user.id).gte('created_at', todayIso),
+      db.from('stories').select('id', { count: 'exact', head: true })
+        .eq('user_id', user.id).eq('status', 'completed').gte('created_at', todayIso),
+      db.from('user_mission_progress').select('id', { count: 'exact', head: true })
+        .eq('user_id', user.id).eq('status', 'completed').gte('updated_at', missionDayStart),
+      this.listMissions(user, { limit: 3 }),
+      db.from('explore_attempts').select('points_awarded').eq('user_id', user.id).gt('points_awarded', 0),
+      this.countStories(user.id),
+      this.countSketches(user.id),
+    ]);
     this.throwOnError(attempts.error, 'dashboard-explore-count');
     this.throwOnError(stories.error, 'dashboard-story-count');
     this.throwOnError(completedMissions.error, 'dashboard-mission-count');
@@ -112,8 +135,8 @@ export class LearningService {
       stats: {
         completed_missions: completedMissions.count ?? 0,
         total_points: (points.data ?? []).reduce((sum, row) => sum + (row.points_awarded ?? 0), 0),
-        stories_created: await this.countStories(user.id),
-        sketches_completed: await this.countSketches(user.id),
+        stories_created: storiesCreated,
+        sketches_completed: sketchesCompleted,
       },
     };
   }
@@ -125,19 +148,8 @@ export class LearningService {
     const date = missionDate();
     const dayStart = missionDayStartIso(date);
 
-    // Daftar misi adalah konten kurasi berukuran kecil, jadi diambil sekaligus
-    // lalu dipecah menjadi set harian sesuai `sort_order`.
-    const { data, error } = await db
-      .from('missions')
-      // '*' supaya tetap jalan sebelum kolom game_key dimigrasikan.
-      .select('*')
-      .eq('is_active', true)
-      .order('sort_order', { ascending: true })
-      .order('id', { ascending: true })
-      .limit(200);
-    this.throwOnError(error, 'mission-list');
-
-    const daily = selectDailyMissions(data ?? [], date).slice(0, limit);
+    const data = await this.getActiveMissions();
+    const daily = selectDailyMissions(data, date).slice(0, limit);
     const progress = new Map<string, { progress_count?: number; status?: string; completed_at?: string | null }>();
     if (daily.length) {
       // Hanya progres hari ini yang dihitung; misi otomatis "reset" tiap hari.
@@ -313,22 +325,31 @@ export class LearningService {
     this.requireLearner(user);
     const today = new Date();
     today.setUTCHours(0, 0, 0, 0);
+    const todayIso = today.toISOString();
     const missionDayStart = missionDayStartIso(missionDate());
-    const [sketchCount, storyCount, badgesUnlocked, completedMissions, points] = await Promise.all([
+    const db = this.supabase.getClient();
+    const [
+      sketchCount,
+      storyCount,
+      badgesUnlocked,
+      completedMissions,
+      points,
+      todaySketch,
+      todayExplore,
+      todayStory,
+    ] = await Promise.all([
       this.countSketches(user.id),
       this.countStories(user.id),
       this.badges.countOwned(user.id),
-      this.supabase.getClient().from('user_mission_progress').select('id', { count: 'exact', head: true })
+      db.from('user_mission_progress').select('id', { count: 'exact', head: true })
         .eq('user_id', user.id).eq('status', 'completed').gte('updated_at', missionDayStart),
-      this.supabase.getClient().from('explore_attempts').select('points_awarded').eq('user_id', user.id),
+      db.from('explore_attempts').select('points_awarded').eq('user_id', user.id).gt('points_awarded', 0),
+      this.countSketches(user.id, todayIso),
+      this.countSince('explore_attempts', user.id, todayIso),
+      this.countSince('stories', user.id, todayIso, 'completed'),
     ]);
     this.throwOnError(completedMissions.error, 'progress-mission-count');
     this.throwOnError(points.error, 'progress-points');
-    const [todaySketch, todayExplore, todayStory] = await Promise.all([
-      this.countSketches(user.id, today.toISOString()),
-      this.countSince('explore_attempts', user.id, today.toISOString()),
-      this.countSince('stories', user.id, today.toISOString(), 'completed'),
-    ]);
     return {
       completed_activities_today: todaySketch + todayExplore + todayStory,
       completed_missions: completedMissions.count ?? 0,
@@ -673,15 +694,18 @@ export class LearningService {
       }
     }
 
-    if (attemptStars > 0) {
-      await this.incrementDailyMissionProgress(user.id, 'sketch_challenge');
-    }
+    const [, totalStars] = await Promise.all([
+      attemptStars > 0
+        ? this.incrementDailyMissionProgress(user.id, 'sketch_challenge')
+        : Promise.resolve(),
+      this.totalLearningScore(user.id),
+    ]);
 
     return {
       success: true,
       stars_earned: attemptStars,
       score_added: attemptScore,
-      total_stars: await this.totalLearningScore(user.id),
+      total_stars: totalStars,
       unlocked_level_id: nextLevel?.id ?? null,
       feedback_message: evaluation.feedback,
     };
@@ -770,8 +794,8 @@ export class LearningService {
   private async totalLearningScore(userId: string): Promise<number> {
     const db = this.supabase.getClient();
     const [explore, sketch] = await Promise.all([
-      db.from('explore_attempts').select('points_awarded').eq('user_id', userId),
-      db.from('sketch_challenge_submissions').select('score_awarded').eq('user_id', userId),
+      db.from('explore_attempts').select('points_awarded').eq('user_id', userId).gt('points_awarded', 0),
+      db.from('sketch_challenge_submissions').select('score_awarded').eq('user_id', userId).gt('score_awarded', 0),
     ]);
 
     if (explore.error) {
@@ -828,50 +852,8 @@ export class LearningService {
 
   async leaderboard(user: AuthUser) {
     this.requireLearner(user);
-    const db = this.supabase.getClient();
-    const [exploreRes, sketchRes, usersRes] = await Promise.all([
-      db.from('explore_attempts').select('user_id, points_awarded'),
-      db.from('sketch_challenge_submissions').select('user_id, score_awarded'),
-      db.auth.admin.listUsers({ page: 1, perPage: 200 }),
-    ]);
-
-    if (exploreRes.error) {
-      this.logger.warn(`[LEADERBOARD] explore-read failed: ${exploreRes.error.message}`);
-    }
-    if (sketchRes.error) {
-      this.logger.warn(`[LEADERBOARD] sketch-read failed: ${sketchRes.error.message}`);
-    }
-
-    const scores = new Map<string, number>();
-    for (const row of exploreRes.data ?? []) {
-      const uid = row.user_id as string | null;
-      if (!uid) continue;
-      scores.set(uid, (scores.get(uid) ?? 0) + (row.points_awarded ?? 0));
-    }
-    for (const row of sketchRes.data ?? []) {
-      const uid = row.user_id as string | null;
-      if (!uid) continue;
-      scores.set(uid, (scores.get(uid) ?? 0) + (row.score_awarded ?? 0));
-    }
-    if (!scores.has(user.id)) {
-      scores.set(user.id, 0);
-    }
-
-    const profileMap = new Map<string, { name: string; avatar: string | null }>();
-    for (const authUser of usersRes.data?.users ?? []) {
-      const role = authUser.app_metadata?.role as string | undefined;
-      if (role === 'admin' || role === 'superadmin') continue;
-      const metaName = authUser.user_metadata?.name;
-      const name =
-        typeof metaName === 'string' && metaName.trim().length > 0
-          ? metaName.trim()
-          : authUser.email?.split('@')[0] ?? 'Pelajar';
-      const avatar =
-        typeof authUser.user_metadata?.avatar === 'string'
-          ? authUser.user_metadata.avatar
-          : null;
-      profileMap.set(authUser.id, { name, avatar });
-    }
+    const snapshot = await this.getLeaderboardSnapshot();
+    const profileMap = new Map(snapshot.profileMap);
     if (!profileMap.has(user.id)) {
       profileMap.set(user.id, {
         name: this.displayName(user),
@@ -882,23 +864,133 @@ export class LearningService {
       });
     }
 
-    const sorted = Array.from(scores.entries())
-      .filter(([uid]) => profileMap.has(uid))
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    const scoreEntries = snapshot.scores.some(([uid]) => uid === user.id)
+      ? snapshot.scores
+      : [...snapshot.scores, [user.id, 0] as [string, number]].sort(
+          (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
+        );
 
-    const items = sorted.slice(0, 50).map(([uid, score], index) => {
-      const profile = profileMap.get(uid)!;
-      return {
-        rank: index + 1,
-        user_id: uid,
-        name: profile.name,
-        avatar: profile.avatar,
-        score,
-        is_current_user: uid === user.id,
-      };
-    });
+    const items = scoreEntries
+      .filter(([uid]) => profileMap.has(uid))
+      .slice(0, 50)
+      .map(([uid, score], index) => {
+        const profile = profileMap.get(uid)!;
+        return {
+          rank: index + 1,
+          user_id: uid,
+          name: profile.name,
+          avatar: profile.avatar,
+          score,
+          is_current_user: uid === user.id,
+        };
+      });
 
     return { items };
+  }
+
+  private async getLeaderboardSnapshot() {
+    const now = Date.now();
+    if (this.leaderboardCache && this.leaderboardCache.expiresAt > now) {
+      return this.leaderboardCache;
+    }
+    if (this.inFlightLeaderboard) {
+      return this.inFlightLeaderboard;
+    }
+
+    this.inFlightLeaderboard = (async () => {
+      const db = this.supabase.getClient();
+      const [exploreRes, sketchRes, usersRes] = await Promise.all([
+        db.from('explore_attempts').select('user_id, points_awarded').gt('points_awarded', 0),
+        db.from('sketch_challenge_submissions').select('user_id, score_awarded').gt('score_awarded', 0),
+        db.auth.admin.listUsers({ page: 1, perPage: 200 }),
+      ]);
+
+      if (exploreRes.error) {
+        this.logger.warn(`[LEADERBOARD] explore-read failed: ${exploreRes.error.message}`);
+      }
+      if (sketchRes.error) {
+        this.logger.warn(`[LEADERBOARD] sketch-read failed: ${sketchRes.error.message}`);
+      }
+
+      const scoreMap = new Map<string, number>();
+      for (const row of exploreRes.data ?? []) {
+        const uid = row.user_id as string | null;
+        if (!uid) continue;
+        scoreMap.set(uid, (scoreMap.get(uid) ?? 0) + (row.points_awarded ?? 0));
+      }
+      for (const row of sketchRes.data ?? []) {
+        const uid = row.user_id as string | null;
+        if (!uid) continue;
+        scoreMap.set(uid, (scoreMap.get(uid) ?? 0) + (row.score_awarded ?? 0));
+      }
+
+      const profileMap = new Map<string, { name: string; avatar: string | null }>();
+      for (const authUser of usersRes.data?.users ?? []) {
+        const role = authUser.app_metadata?.role as string | undefined;
+        if (role === 'admin' || role === 'superadmin') continue;
+        const metaName = authUser.user_metadata?.name;
+        const name =
+          typeof metaName === 'string' && metaName.trim().length > 0
+            ? metaName.trim()
+            : authUser.email?.split('@')[0] ?? 'Pelajar';
+        const avatar =
+          typeof authUser.user_metadata?.avatar === 'string'
+            ? authUser.user_metadata.avatar
+            : null;
+        profileMap.set(authUser.id, { name, avatar });
+        if (!scoreMap.has(authUser.id)) {
+          scoreMap.set(authUser.id, 0);
+        }
+      }
+
+      const scores = Array.from(scoreMap.entries()).sort(
+        (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
+      );
+
+      const snapshot = {
+        scores,
+        profileMap,
+        expiresAt: Date.now() + LEADERBOARD_CACHE_TTL_MS,
+      };
+      if (!exploreRes.error && !sketchRes.error && !usersRes.error) {
+        this.leaderboardCache = snapshot;
+      }
+      return snapshot;
+    })().finally(() => {
+      this.inFlightLeaderboard = undefined;
+    });
+
+    return this.inFlightLeaderboard;
+  }
+
+  private async getActiveMissions(): Promise<any[]> {
+    const now = Date.now();
+    if (this.missionsCache && this.missionsCache.expiresAt > now) {
+      return this.missionsCache.rows;
+    }
+    if (this.inFlightMissions) {
+      return this.inFlightMissions;
+    }
+
+    this.inFlightMissions = (async () => {
+      const { data, error } = await this.supabase
+        .getClient()
+        .from('missions')
+        // '*' supaya tetap jalan sebelum kolom game_key dimigrasikan.
+        .select('*')
+        .eq('is_active', true)
+        .order('sort_order', { ascending: true })
+        .order('id', { ascending: true })
+        .limit(200);
+      this.throwOnError(error, 'mission-list');
+      const rows = data ?? [];
+      this.missionsCache = { rows, expiresAt: Date.now() + MISSIONS_CACHE_TTL_MS };
+      return rows;
+    })().finally(() => {
+      this.inFlightMissions = undefined;
+    });
+
+    return this.inFlightMissions;
   }
 
   async incrementDailyMissionProgress(
@@ -912,14 +1004,8 @@ export class LearningService {
       const date = missionDate();
       const dayStart = missionDayStartIso(date);
 
-      const { data: missions, error } = await db
-        .from('missions')
-        .select('*')
-        .eq('is_active', true)
-        .order('sort_order', { ascending: true })
-        .order('id', { ascending: true })
-        .limit(200);
-      if (error || !missions?.length) return;
+      const missions = await this.getActiveMissions();
+      if (!missions.length) return;
 
       const daily = selectDailyMissions(missions, date).filter(
         (m) =>

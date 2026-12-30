@@ -150,6 +150,11 @@ describe('SketchToStoryService.generateStory (ML-first -> Gemini fallback)', () 
     expect(result.provider).toBe('gemini');
     expect(result.detected_object).toBe('kucing');
     expect(generateFromImage).toHaveBeenCalledTimes(1);
+
+    // Request berikutnya dalam masa cooldown langsung fallback ke Gemini tanpa memanggil ML lagi.
+    await service.generateStory(dummyUser, dummyFile);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    expect(generateFromImage).toHaveBeenCalledTimes(2);
   });
 
   it('rejects admin and superadmin accounts from generateStory', async () => {

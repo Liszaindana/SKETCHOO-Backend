@@ -1,7 +1,7 @@
 import { ForbiddenException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { User } from '@supabase/supabase-js';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { AuthService } from './auth.service.js';
 
 function makeUser(role?: string): User {
@@ -64,5 +64,39 @@ describe('AuthService.assertPortalAccess', () => {
     expect(service.toPublicUser(makeUser('superadmin')).role).toBe(
       'superadmin',
     );
+  });
+
+  it('caches and deduplicates getUser lookups and evicts on logout', async () => {
+    const config = new ConfigService({
+      SUPABASE_URL: 'https://example.supabase.co',
+      SUPABASE_ANON_KEY: 'anon-key',
+    });
+    const cachedService = new AuthService(config);
+    const user = makeUser();
+    const getUserMock = vi.fn().mockResolvedValue({ data: { user }, error: null });
+    const clientSpy = vi
+      .spyOn(cachedService as any, 'publicClient')
+      .mockReturnValue({ auth: { getUser: getUserMock } });
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(null, { status: 204 }));
+
+    const [first, second] = await Promise.all([
+      cachedService.getUser('token-123'),
+      cachedService.getUser('token-123'),
+    ]);
+    const third = await cachedService.getUser('token-123');
+
+    expect(first).toBe(user);
+    expect(second).toBe(user);
+    expect(third).toBe(user);
+    expect(getUserMock).toHaveBeenCalledTimes(1);
+
+    await cachedService.logout('token-123');
+    await cachedService.getUser('token-123');
+    expect(getUserMock).toHaveBeenCalledTimes(2);
+
+    clientSpy.mockRestore();
+    fetchSpy.mockRestore();
   });
 });

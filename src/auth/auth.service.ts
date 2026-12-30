@@ -19,11 +19,17 @@ import type { UpdateProfileDto } from './dto/update-profile.dto.js';
 const RESET_TOKEN_TTL_SECONDS = 300;
 const RESET_CODE_TTL_SECONDS = 600;
 const RESET_CODE_MAX_ATTEMPTS = 5;
+const USER_CACHE_TTL_MS = 30_000;
+const USER_CACHE_MAX_ENTRIES = 1_000;
 
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
   private brevoTransporter?: Transporter;
+  private cachedPublicClient?: { cacheKey: string; client: SupabaseClient };
+  private cachedAdminClient?: { cacheKey: string; client: SupabaseClient };
+  private readonly userCache = new Map<string, { user: User; expiresAt: number }>();
+  private readonly inFlightUserLookups = new Map<string, Promise<User>>();
 
   constructor(private readonly config: ConfigService) {}
 
@@ -198,6 +204,7 @@ export class AuthService {
   }
 
   async logout(accessToken: string) {
+    this.evictUserCache(accessToken);
     const response = await this.authRequest('/logout?scope=global', accessToken, {
       method: 'POST',
     });
@@ -210,6 +217,25 @@ export class AuthService {
   }
 
   async getUser(accessToken: string): Promise<User> {
+    const cacheKey = this.hashToken(accessToken);
+    const now = Date.now();
+    const cached = this.userCache.get(cacheKey);
+    if (cached) {
+      if (cached.expiresAt > now) return cached.user;
+      this.userCache.delete(cacheKey);
+    }
+
+    const inFlight = this.inFlightUserLookups.get(cacheKey);
+    if (inFlight) return inFlight;
+
+    const lookup = this.fetchAndCacheUser(accessToken, cacheKey).finally(() => {
+      this.inFlightUserLookups.delete(cacheKey);
+    });
+    this.inFlightUserLookups.set(cacheKey, lookup);
+    return lookup;
+  }
+
+  private async fetchAndCacheUser(accessToken: string, cacheKey: string): Promise<User> {
     let result;
     try {
       result = await this.publicClient().auth.getUser(accessToken);
@@ -226,6 +252,8 @@ export class AuthService {
     if (error || !data.user) {
       throw new UnauthorizedException('Access token tidak valid.');
     }
+
+    this.setUserCache(cacheKey, accessToken, data.user);
     return data.user;
   }
 
@@ -246,6 +274,7 @@ export class AuthService {
     }
 
     const user = (await response.json()) as User;
+    this.setUserCache(this.hashToken(accessToken), accessToken, user);
     return this.toPublicUser(user);
   }
 
@@ -405,13 +434,19 @@ export class AuthService {
     if (!url || !key) {
       throw new ServiceUnavailableException('Konfigurasi Supabase belum lengkap.');
     }
-    return createClient(url, key, {
+    const cacheKey = `${url}::${key}`;
+    if (this.cachedPublicClient?.cacheKey === cacheKey) {
+      return this.cachedPublicClient.client;
+    }
+    const client = createClient(url, key, {
       auth: {
         persistSession: false,
         autoRefreshToken: false,
         detectSessionInUrl: false,
       },
     });
+    this.cachedPublicClient = { cacheKey, client };
+    return client;
   }
 
   private adminClient(): SupabaseClient {
@@ -424,13 +459,47 @@ export class AuthService {
         'Password reset memerlukan SUPABASE_SECRET_KEY di backend.',
       );
     }
-    return createClient(url, serviceKey, {
+    const cacheKey = `${url}::${serviceKey}`;
+    if (this.cachedAdminClient?.cacheKey === cacheKey) {
+      return this.cachedAdminClient.client;
+    }
+    const client = createClient(url, serviceKey, {
       auth: {
         persistSession: false,
         autoRefreshToken: false,
         detectSessionInUrl: false,
       },
     });
+    this.cachedAdminClient = { cacheKey, client };
+    return client;
+  }
+
+  private setUserCache(cacheKey: string, accessToken: string, user: User) {
+    const now = Date.now();
+    const jwtExpMs = this.jwtExpiryMs(accessToken);
+    const maxAllowed = jwtExpMs !== null ? Math.min(now + USER_CACHE_TTL_MS, jwtExpMs - 1_000) : now + USER_CACHE_TTL_MS;
+    if (maxAllowed <= now) return;
+
+    if (this.userCache.size >= USER_CACHE_MAX_ENTRIES) {
+      const oldestKey = this.userCache.keys().next().value;
+      if (oldestKey) this.userCache.delete(oldestKey);
+    }
+    this.userCache.set(cacheKey, { user, expiresAt: maxAllowed });
+  }
+
+  private evictUserCache(accessToken: string) {
+    this.userCache.delete(this.hashToken(accessToken));
+  }
+
+  private jwtExpiryMs(accessToken: string): number | null {
+    const parts = accessToken.split('.');
+    if (parts.length !== 3 || !parts[1]) return null;
+    try {
+      const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as { exp?: unknown };
+      return typeof payload.exp === 'number' && Number.isFinite(payload.exp) ? payload.exp * 1000 : null;
+    } catch {
+      return null;
+    }
   }
 
   private async authRequest(path: string, accessToken: string, init: RequestInit) {

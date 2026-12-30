@@ -86,13 +86,43 @@ export class BadgeService {
 
     const owned = new Map((data ?? []).map((row) => [row.badge_id as string, row.obtained_at as string]));
     const nowIso = new Date().toISOString();
+
+    // Bagikan query tabel yang sama antar-badge agar tidak memicu N+1 atau query ganda.
+    let sketchProgressPromise: Promise<Array<{ level_id: string; high_stars: number }>> | null = null;
+    const getSketchProgress = () => {
+      sketchProgressPromise ??= (async () => {
+        const { data: rows, error: sketchError } = await db
+          .from('user_sketch_challenge_progress')
+          .select('level_id, high_stars')
+          .eq('user_id', userId)
+          .gte('high_stars', 1)
+          .limit(50);
+        this.throwOnError(sketchError, 'sketch-progress');
+        return (rows ?? []) as Array<{ level_id: string; high_stars: number }>;
+      })();
+      return sketchProgressPromise;
+    };
+
+    const needsPenjelajah = !owned.has('penjelajah_cilik');
+    let exploreStatsPromise: Promise<{ penjelajah: number; puzzle: number }> | null = null;
+    const getExploreStats = () => {
+      exploreStatsPromise ??= this.countExploreStats(
+        userId,
+        needsPenjelajah ? EXPLORE_GAMES : ['puzzle'],
+      );
+      return exploreStatsPromise;
+    };
+
     const items = await Promise.all(
       BADGE_IDS.map(async (id): Promise<BadgeState> => {
         const target = BADGE_TARGETS[id];
         const obtainedAt = owned.get(id);
         // Badge yang sudah didapat tidak dihitung ulang dan tidak bisa hilang.
         if (obtainedAt) return { id, current: target, target, owned: true, obtained_at: obtainedAt };
-        const current = Math.min(target, await this.progress(id, userId));
+        const current = Math.min(
+          target,
+          await this.progress(id, userId, getSketchProgress, getExploreStats),
+        );
         const reached = current >= target;
         return { id, current, target, owned: reached, obtained_at: reached ? nowIso : null };
       }),
@@ -109,18 +139,22 @@ export class BadgeService {
     return { items, stored };
   }
 
-  private async progress(id: BadgeId, userId: string): Promise<number> {
+  private async progress(
+    id: BadgeId,
+    userId: string,
+    getSketchProgress: () => Promise<Array<{ level_id: string; high_stars: number }>>,
+    getExploreStats: () => Promise<{ penjelajah: number; puzzle: number }>,
+  ): Promise<number> {
     const db = this.supabase.getClient();
     const target = BADGE_TARGETS[id];
     switch (id) {
-      case 'pelukis_hebat':
+      case 'pelukis_hebat': {
+        const rows = await getSketchProgress();
+        return rows.length;
+      }
       case 'kreatif_banget': {
-        // Satu baris per level, jadi mengulang level yang sama tidak menambah.
-        const { data, error } = await db.from('user_sketch_challenge_progress')
-          .select('level_id').eq('user_id', userId)
-          .gte('high_stars', id === 'kreatif_banget' ? PERFECT_STARS : 1).limit(target);
-        this.throwOnError(error, id);
-        return data?.length ?? 0;
+        const rows = await getSketchProgress();
+        return rows.filter((row) => (row.high_stars ?? 0) >= PERFECT_STARS).length;
       }
       case 'si_jago_cerita': {
         const { data, error } = await db.from('stories')
@@ -137,29 +171,59 @@ export class BadgeService {
       }
       // Stage berbeda; mengulang stage yang sama tidak menambah.
       case 'penjelajah_cilik':
-        return this.countCorrect(id, userId, EXPLORE_GAMES, 1);
+        return (await getExploreStats()).penjelajah;
       // Tiap puzzle dihitung paling banyak PUZZLE_REPEATS kali.
       case 'jago_puzzle':
-        return this.countCorrect(id, userId, ['puzzle'], PUZZLE_REPEATS);
+        return (await getExploreStats()).puzzle;
     }
   }
 
-  /** Total jawaban benar, maksimal `perQuestion` untuk setiap soal. */
-  private async countCorrect(
-    id: BadgeId, userId: string, games: string[], perQuestion: number,
-  ): Promise<number> {
+  /** Hitung jawaban benar sekali jalan untuk menghindari N+1 query ke Supabase. */
+  private async countExploreStats(
+    userId: string,
+    games: string[],
+  ): Promise<{ penjelajah: number; puzzle: number }> {
     const db = this.supabase.getClient();
-    const { data: questions, error } = await db.from('explore_questions')
-      .select('id').in('activity_type', games).limit(50);
-    this.throwOnError(error, id);
-    const counts = await Promise.all((questions ?? []).map(async (question) => {
-      const { data, error: attemptError } = await db.from('explore_attempts')
-        .select('id').eq('user_id', userId).eq('is_correct', true)
-        .eq('question_id', question.id).limit(perQuestion);
-      this.throwOnError(attemptError, id);
-      return data?.length ?? 0;
-    }));
-    return counts.reduce((sum, count) => sum + count, 0);
+    const { data: questions, error } = await db
+      .from('explore_questions')
+      .select('id, activity_type')
+      .in('activity_type', games)
+      .limit(200);
+    this.throwOnError(error, 'explore-questions');
+
+    const questionRows = (questions ?? []) as Array<{ id: string; activity_type: string }>;
+    if (!questionRows.length) return { penjelajah: 0, puzzle: 0 };
+
+    const questionIds = questionRows.map((q) => q.id);
+    const puzzleIds = new Set(
+      questionRows.filter((q) => q.activity_type === 'puzzle').map((q) => q.id),
+    );
+
+    const { data: attempts, error: attemptError } = await db
+      .from('explore_attempts')
+      .select('question_id')
+      .eq('user_id', userId)
+      .eq('is_correct', true)
+      .in('question_id', questionIds);
+    this.throwOnError(attemptError, 'explore-attempts');
+
+    const counts = new Map<string, number>();
+    for (const row of (attempts ?? []) as Array<{ question_id: string }>) {
+      const qid = row.question_id;
+      counts.set(qid, (counts.get(qid) ?? 0) + 1);
+    }
+
+    let penjelajah = 0;
+    for (const qid of questionIds) {
+      if ((counts.get(qid) ?? 0) >= 1) penjelajah += 1;
+    }
+
+    let puzzle = 0;
+    for (const qid of puzzleIds) {
+      puzzle += Math.min(PUZZLE_REPEATS, counts.get(qid) ?? 0);
+    }
+
+    return { penjelajah, puzzle };
   }
 
   private isMissingTable(error: DbError): boolean {
