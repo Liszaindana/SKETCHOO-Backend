@@ -7,6 +7,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import type { AuthUser } from '../auth/auth.types.js';
+import { ArtworkStorageService } from '../common/supabase/artwork-storage.service.js';
 import { SupabaseAdminService } from '../common/supabase/supabase-admin.service.js';
 import type {
   CompleteSketchChallengeDto,
@@ -63,6 +64,7 @@ type HistoryItem = {
   score: number | null;
   created_at: string;
   artwork_image_url?: string | null;
+  stars_earned?: number;
 };
 
 @Injectable()
@@ -83,6 +85,7 @@ export class LearningService {
   constructor(
     private readonly supabase: SupabaseAdminService,
     private readonly badges: BadgeService,
+    private readonly artworks: ArtworkStorageService,
   ) {}
 
   async dashboard(user: AuthUser) {
@@ -287,7 +290,11 @@ export class LearningService {
     const rows = data ?? [];
     const hasMore = rows.length > (query.limit ?? 25);
     const items = hasMore ? rows.slice(0, query.limit ?? 25) : rows;
-    return { items, next_cursor: hasMore ? items.at(-1)?.id ?? null : null };
+    const images = await this.artworks.toUrls(items.map((item) => item.image_url));
+    return {
+      items: items.map((item, index) => ({ ...item, image_url: images[index] })),
+      next_cursor: hasMore ? items.at(-1)?.id ?? null : null,
+    };
   }
 
   async getStory(user: AuthUser, storyId: string) {
@@ -297,7 +304,8 @@ export class LearningService {
       .eq('id', storyId).eq('user_id', user.id).maybeSingle();
     this.throwOnError(error, 'story-get');
     if (!data) throw new NotFoundException('Cerita tidak ditemukan atau tidak dapat diakses.');
-    return data;
+    const [imageUrl] = await this.artworks.toUrls([data.image_url]);
+    return { ...data, image_url: imageUrl };
   }
 
   async history(user: AuthUser, query: HistoryQueryDto) {
@@ -313,8 +321,9 @@ export class LearningService {
     const hasMore = all.length > (query.limit ?? 25);
     const items = hasMore ? all.slice(0, query.limit ?? 25) : all;
     const last = items.at(-1);
+    const covers = await this.artworks.toUrls(items.map((item) => item.artwork_image_url));
     return {
-      items,
+      items: items.map((item, index) => ({ ...item, artwork_image_url: covers[index] })),
       next_cursor: hasMore && last
         ? Buffer.from(JSON.stringify({ created_at: last.created_at, id: last.id }), 'utf8').toString('base64url')
         : null,
@@ -381,7 +390,7 @@ export class LearningService {
       sketch: 'id, template_id, similarity_score, feedback, created_at, template:sketch_templates(title)',
       sketch_challenge: 'id, level_id, stars_earned, score_awarded, feedback_message, artwork_image_url, created_at',
       explore: 'id, is_correct, points_awarded, created_at, question:explore_questions(prompt)',
-      story: 'id, status, title, detected_object, created_at',
+      story: 'id, status, title, detected_object, image_url, created_at',
     } as const;
     const table = type === 'sketch'
       ? 'sketch_submissions'
@@ -420,6 +429,7 @@ export class LearningService {
           score: row.score_awarded ?? 0,
           created_at: row.created_at,
           artwork_image_url: row.artwork_image_url ?? null,
+          stars_earned: row.stars_earned ?? 0,
         };
       }
       if (type === 'explore') {
@@ -440,6 +450,7 @@ export class LearningService {
         summary: row.status === 'completed' ? 'Cerita berhasil dibuat' : `Status: ${row.status}`,
         score: null,
         created_at: row.created_at,
+        artwork_image_url: row.image_url ?? null,
       };
     });
   }
@@ -651,7 +662,7 @@ export class LearningService {
       score_awarded: attemptScore,
       artwork_image_url: input.artwork_image_url ?? null,
       feedback_message: evaluation.feedback,
-    });
+    }).select('id').maybeSingle();
 
     const [progressResult, submissionResult] = await Promise.all([
       upsertCurrentProg,
@@ -703,12 +714,32 @@ export class LearningService {
 
     return {
       success: true,
+      // Dipakai aplikasi untuk mengirim gambarnya; null bila tidak tersimpan.
+      submission_id: submissionResult.data?.id ?? null,
       stars_earned: attemptStars,
       score_added: attemptScore,
       total_stars: totalStars,
       unlocked_level_id: nextLevel?.id ?? null,
       feedback_message: evaluation.feedback,
     };
+  }
+
+  /** Menyimpan gambar hasil anak sebagai cover di History. */
+  async saveSketchArtwork(user: AuthUser, submissionId: string, file?: Express.Multer.File) {
+    this.requireLearner(user);
+    if (!file?.buffer?.length) throw new BadRequestException('File gambar wajib dikirim.');
+    const db = this.supabase.getClient();
+    const { data, error } = await db.from('sketch_challenge_submissions')
+      .select('id').eq('id', submissionId).eq('user_id', user.id).maybeSingle();
+    this.throwOnError(error, 'sketch-artwork-find');
+    if (!data) throw new NotFoundException('Hasil gambar tidak ditemukan.');
+
+    const path = await this.artworks.save(user.id, 'sketch-challenge', submissionId, file);
+    if (!path) throw new ServiceUnavailableException('Gambar belum tersimpan. Coba lagi.');
+    const updated = await db.from('sketch_challenge_submissions')
+      .update({ artwork_image_url: path }).eq('id', submissionId).eq('user_id', user.id);
+    this.throwOnError(updated.error, 'sketch-artwork-save');
+    return { success: true };
   }
 
   async joinClassroom(user: AuthUser, input: JoinClassroomDto) {

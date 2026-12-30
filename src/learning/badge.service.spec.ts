@@ -1,3 +1,4 @@
+import { ArtworkStorageService } from '../common/supabase/artwork-storage.service.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SupabaseAdminService } from '../common/supabase/supabase-admin.service.js';
 import { BadgeService } from './badge.service.js';
@@ -71,7 +72,7 @@ describe('badge dan misi', () => {
     db = new FakeDb();
     const supabase = { getClient: () => db } as unknown as SupabaseAdminService;
     badges = new BadgeService(supabase);
-    learning = new LearningService(supabase, badges);
+    learning = new LearningService(supabase, badges, new ArtworkStorageService(supabase));
     db.tables.explore_questions = [
       ...['a', 'b', 'c'].map((id) => ({ id: `huruf-${id}`, activity_type: 'object_recognition' })),
       ...['a', 'b', 'c', 'd'].map((id) => ({ id: `hitung-${id}`, activity_type: 'counting' })),

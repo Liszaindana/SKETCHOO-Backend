@@ -6,9 +6,13 @@ import {
   ParseUUIDPipe,
   Post,
   Query,
+  UploadedFile,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import { Throttle } from '@nestjs/throttler';
+import { memoryStorage } from 'multer';
 import { CurrentUser } from '../auth/current-user.decorator.js';
 import { SupabaseAuthGuard } from '../auth/auth.guard.js';
 import type { AuthUser } from '../auth/auth.types.js';
@@ -67,6 +71,21 @@ export class LearningController {
     @Body() body: CompleteSketchChallengeDto,
   ) {
     return this.learning.completeSketchChallenge(user, body);
+  }
+
+  @Post('sketch-challenge/submissions/:submission_id/artwork')
+  @Throttle({ default: { limit: 30, ttl: 60_000 } })
+  @UseInterceptors(FileInterceptor('image', {
+    storage: memoryStorage(),
+    limits: { fileSize: 2 * 1024 * 1024 },
+    fileFilter: (_, file, callback) => callback(null, file.mimetype === 'image/png'),
+  }))
+  saveSketchArtwork(
+    @CurrentUser() user: AuthUser,
+    @Param('submission_id', new ParseUUIDPipe()) submissionId: string,
+    @UploadedFile() file?: Express.Multer.File,
+  ) {
+    return this.learning.saveSketchArtwork(user, submissionId, file);
   }
 
   @Post('classrooms/join')

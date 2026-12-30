@@ -1,3 +1,4 @@
+import { ArtworkStorageService } from '../common/supabase/artwork-storage.service.js';
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { AuthUser } from '../auth/auth.types.js';
 import type { SupabaseAdminService } from '../common/supabase/supabase-admin.service.js';
@@ -167,7 +168,7 @@ describe('Classroom join & teacher student list integration', () => {
   beforeEach(() => {
     db = new FakeClassroomDb();
     const supabase = { getClient: () => db } as unknown as SupabaseAdminService;
-    learning = new LearningService(supabase, new BadgeService(supabase));
+    learning = new LearningService(supabase, new BadgeService(supabase), new ArtworkStorageService(supabase));
     const access = new SchoolAccessService(supabase);
     adminFoundation = new AdminFoundationService(access);
 

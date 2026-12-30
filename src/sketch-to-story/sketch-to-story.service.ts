@@ -9,6 +9,7 @@ import {
 } from '@nestjs/common';
 import { v4 as uuidv4 } from 'uuid';
 import type { AuthUser } from '../auth/auth.types.js';
+import { ArtworkStorageService } from '../common/supabase/artwork-storage.service.js';
 import { SupabaseAdminService } from '../common/supabase/supabase-admin.service.js';
 import { LearningService } from '../learning/learning.service.js';
 import type {
@@ -54,6 +55,7 @@ export class SketchToStoryService {
     private readonly supabase: SupabaseAdminService,
     private readonly gemini: GeminiStoryClient,
     @Optional() private readonly learning?: LearningService,
+    @Optional() private readonly artworks?: ArtworkStorageService,
   ) {}
 
   // ── Generate cerita: ML-first, fallback ke Gemini Vision ─────────────────
@@ -119,6 +121,8 @@ export class SketchToStoryService {
 
     // Best-effort simpan ke Supabase agar riwayat tetap tercatat.
     const storyText = generated.scenes.map((s) => s.teks).join('\n\n');
+    const imagePath =
+      (await this.artworks?.save(user.id, 'story', storyId, file)) ?? null;
     try {
       const { error } = await this.supabase.getClient().from('stories').insert({
         id: storyId,
@@ -132,7 +136,7 @@ export class SketchToStoryService {
           provider === 'ml'
             ? 'sketchoo-ml'
             : process.env['GEMINI_MODEL']?.trim() || 'gemini-2.5-flash',
-        image_url: null,
+        image_url: imagePath,
       });
       if (error) {
         this.logger.warn(
@@ -224,6 +228,7 @@ export class SketchToStoryService {
     if (!data) {
       throw new NotFoundException('Cerita tidak ditemukan.');
     }
+    const [imageUrl] = (await this.artworks?.toUrls([data.image_url])) ?? [];
 
     return {
       story_id: data.id,
@@ -231,7 +236,7 @@ export class SketchToStoryService {
       title: data.title ?? undefined,
       story_text: data.story_text ?? undefined,
       detected_object: data.detected_object ?? undefined,
-      image_url: data.image_url ?? undefined,
+      image_url: imageUrl ?? undefined,
     };
   }
 
