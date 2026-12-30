@@ -719,7 +719,7 @@ export class LearningService {
     // 1. Cek sesi kode aktif di kelas
     const { data: session } = await db
       .from('learning_sessions')
-      .select('classroom_id, school_id')
+      .select('id, classroom_id, school_id')
       .eq('status', 'active')
       .ilike('device_label', `JOIN_CODE:${clean}`)
       .order('started_at', { ascending: false })
@@ -761,6 +761,13 @@ export class LearningService {
       });
     }
 
+    const studentId = await this.registerJoinedStudent(
+      user,
+      matched.school_id,
+      matched.id,
+      session?.id,
+    );
+
     let teacherName = 'Guru Kelas';
     try {
       const { data: membership } = await db
@@ -783,12 +790,138 @@ export class LearningService {
     const schoolObj = matched.schools as { name?: string } | null;
 
     return {
+      student_id: studentId,
       classroom_id: matched.id,
       classroom_name: matched.name,
       school_name: schoolObj?.name ?? 'Sekolah Sketchoo',
       grade_label: matched.grade_label ?? '',
       teacher_name: teacherName,
     };
+  }
+
+  /**
+   * Daftarkan atau perbarui profil siswa di tabel `students` (plus peserta sesi aktif)
+   * agar muncul di daftar siswa guru saat bergabung lewat kode kelas.
+   */
+  private async registerJoinedStudent(
+    user: AuthUser,
+    schoolId: string,
+    classroomId: string,
+    sessionId?: string,
+  ): Promise<string | null> {
+    const db = this.supabase.getClient();
+    const name = this.displayName(user).trim().slice(0, 80) || 'Siswa';
+    const nowIso = new Date().toISOString();
+
+    let hasUserIdColumn = true;
+    let existing: { id: string } | null = null;
+
+    const byUserId = await db
+      .from('students')
+      .select('id')
+      .eq('school_id', schoolId)
+      .eq('user_id', user.id)
+      .limit(1)
+      .maybeSingle();
+
+    if (this.isMissingColumn(byUserId.error, 'user_id')) {
+      hasUserIdColumn = false;
+    } else {
+      this.throwOnError(byUserId.error, 'classroom-join-student-lookup');
+      existing = byUserId.data as { id: string } | null;
+    }
+
+    if (!existing) {
+      const byCreator = await db
+        .from('students')
+        .select('id')
+        .eq('school_id', schoolId)
+        .eq('created_by_user_id', user.id)
+        .limit(1)
+        .maybeSingle();
+      this.throwOnError(byCreator.error, 'classroom-join-student-creator-lookup');
+      existing = byCreator.data as { id: string } | null;
+    }
+
+    let studentId: string | null = existing?.id ?? null;
+
+    if (studentId) {
+      const patch: Record<string, unknown> = {
+        classroom_id: classroomId,
+        name,
+        is_active: true,
+        updated_at: nowIso,
+      };
+      if (hasUserIdColumn) patch.user_id = user.id;
+
+      const { error: updateError } = await db
+        .from('students')
+        .update(patch)
+        .eq('id', studentId)
+        .eq('school_id', schoolId);
+      this.throwOnError(updateError, 'classroom-join-student-update');
+    } else {
+      const payload: Record<string, unknown> = {
+        school_id: schoolId,
+        classroom_id: classroomId,
+        name,
+        is_active: true,
+        created_by_user_id: user.id,
+      };
+      if (hasUserIdColumn) payload.user_id = user.id;
+
+      const { data: inserted, error: insertError } = await db
+        .from('students')
+        .insert(payload)
+        .select('id')
+        .single();
+
+      if (insertError?.code === '23505') {
+        const retryLookup = await db
+          .from('students')
+          .select('id')
+          .eq('school_id', schoolId)
+          .eq(hasUserIdColumn ? 'user_id' : 'created_by_user_id', user.id)
+          .limit(1)
+          .maybeSingle();
+        this.throwOnError(retryLookup.error, 'classroom-join-student-retry');
+        studentId = (retryLookup.data as { id: string } | null)?.id ?? null;
+        if (studentId) {
+          const { error: updateError } = await db
+            .from('students')
+            .update({ classroom_id: classroomId, name, is_active: true, updated_at: nowIso })
+            .eq('id', studentId)
+            .eq('school_id', schoolId);
+          this.throwOnError(updateError, 'classroom-join-student-update');
+        }
+      } else {
+        this.throwOnError(insertError, 'classroom-join-student-insert');
+        studentId = (inserted as { id?: string } | null)?.id ?? null;
+      }
+    }
+
+    if (sessionId && studentId) {
+      const { error: partError } = await db
+        .from('learning_session_participants')
+        .upsert(
+          { session_id: sessionId, student_id: studentId },
+          { onConflict: 'session_id,student_id', ignoreDuplicates: true },
+        );
+      if (partError) {
+        this.logger.warn(`[CLASSROOM] participant upsert skipped: ${partError.message}`);
+      }
+    }
+
+    return studentId;
+  }
+
+  private isMissingColumn(error: { code?: string; message?: string } | null, column: string): boolean {
+    if (!error) return false;
+    return (
+      error.code === '42703' ||
+      error.code === 'PGRST204' ||
+      (error.message ?? '').includes(column)
+    );
   }
 
   private async totalLearningScore(userId: string): Promise<number> {

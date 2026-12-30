@@ -103,36 +103,149 @@ export class AdminFoundationService {
   async studentProgress(user: AuthUser, studentId: string) {
     const scope = await this.access.requireAdmin(user);
     await this.requireStudent(scope.school_id, studentId);
-    const { data, error } = await this.access.getClient().from('activities')
-      .select('activity_type, points_awarded, created_at')
-      .eq('student_id', studentId)
-      .order('created_at', { ascending: false });
+    const db = this.access.getClient();
+    const [{ data, error }, linkedUserId] = await Promise.all([
+      db.from('activities')
+        .select('activity_type, points_awarded, created_at')
+        .eq('student_id', studentId)
+        .order('created_at', { ascending: false }),
+      this.resolveLinkedUserId(scope.school_id, studentId),
+    ]);
     this.throwOnError(error, 'student-progress');
     const records = data ?? [];
+
+    let completedActivities = records.length;
+    let submittedSketches = records.filter((item) => item.activity_type === 'sketch_challenge').length;
+    let generatedStories = records.filter((item) => item.activity_type === 'story').length;
+    let totalPoints = records.reduce((sum, item) => sum + (item.points_awarded ?? 0), 0);
+    let lastActivityAt: string | null = records[0]?.created_at ?? null;
+
+    if (linkedUserId) {
+      const [exploreRes, sketchRes, storyRes] = await Promise.all([
+        db.from('explore_attempts')
+          .select('points_awarded, created_at')
+          .eq('user_id', linkedUserId)
+          .order('created_at', { ascending: false }),
+        db.from('sketch_challenge_submissions')
+          .select('score_awarded, stars_earned, created_at')
+          .eq('user_id', linkedUserId)
+          .order('created_at', { ascending: false }),
+        db.from('stories')
+          .select('created_at')
+          .eq('user_id', linkedUserId)
+          .eq('status', 'completed')
+          .order('created_at', { ascending: false }),
+      ]);
+      const exploreRows = exploreRes.data ?? [];
+      const sketchRows = sketchRes.data ?? [];
+      const storyRows = storyRes.data ?? [];
+
+      completedActivities += exploreRows.length + sketchRows.length + storyRows.length;
+      submittedSketches += sketchRows.filter((row) => (row.stars_earned ?? 0) > 0).length;
+      generatedStories += storyRows.length;
+      totalPoints +=
+        exploreRows.reduce((sum, row) => sum + (row.points_awarded ?? 0), 0) +
+        sketchRows.reduce((sum, row) => sum + (row.score_awarded ?? 0), 0);
+
+      const candidates = [
+        lastActivityAt,
+        exploreRows[0]?.created_at ?? null,
+        sketchRows[0]?.created_at ?? null,
+        storyRows[0]?.created_at ?? null,
+      ].filter((ts): ts is string => Boolean(ts));
+      if (candidates.length) {
+        candidates.sort((a, b) => b.localeCompare(a));
+        lastActivityAt = candidates[0] ?? null;
+      }
+    }
+
     return {
       student_id: studentId,
-      completed_activities: records.length,
-      submitted_sketches: records.filter((item) => item.activity_type === 'sketch_challenge').length,
-      generated_stories: records.filter((item) => item.activity_type === 'story').length,
-      total_points: records.reduce((sum, item) => sum + (item.points_awarded ?? 0), 0),
-      last_activity_at: records[0]?.created_at ?? null,
+      completed_activities: completedActivities,
+      submitted_sketches: submittedSketches,
+      generated_stories: generatedStories,
+      total_points: totalPoints,
+      last_activity_at: lastActivityAt,
     };
   }
 
   async studentHistory(user: AuthUser, studentId: string, query: ListQueryDto) {
     const scope = await this.access.requireAdmin(user);
     await this.requireStudent(scope.school_id, studentId);
-    let request = this.access.getClient().from('activities')
+    const db = this.access.getClient();
+    const limit = query.limit ?? 25;
+    let request = db.from('activities')
       .select('id, activity_type, title, score, points_awarded, result_summary, created_at')
       .eq('student_id', studentId).order('id', { ascending: true })
-      .limit((query.limit ?? 25) + 1);
+      .limit(limit + 1);
     if (query.cursor) request = request.gt('id', query.cursor);
-    const { data, error } = await request;
+
+    const [{ data, error }, linkedUserId] = await Promise.all([
+      request,
+      query.cursor ? Promise.resolve(null) : this.resolveLinkedUserId(scope.school_id, studentId),
+    ]);
     this.throwOnError(error, 'student-history');
     const rows = data ?? [];
-    const hasMore = rows.length > (query.limit ?? 25);
-    const items = hasMore ? rows.slice(0, query.limit ?? 25) : rows;
-    return { items, next_cursor: hasMore ? items.at(-1)?.id ?? null : null };
+
+    if (!linkedUserId) {
+      const hasMore = rows.length > limit;
+      const items = hasMore ? rows.slice(0, limit) : rows;
+      return { items, next_cursor: hasMore ? items.at(-1)?.id ?? null : null };
+    }
+
+    const [exploreRes, sketchRes, storyRes] = await Promise.all([
+      db.from('explore_attempts')
+        .select('id, is_correct, points_awarded, created_at, question:explore_questions(prompt)')
+        .eq('user_id', linkedUserId)
+        .order('created_at', { ascending: false })
+        .limit(limit),
+      db.from('sketch_challenge_submissions')
+        .select('id, level_id, stars_earned, score_awarded, feedback_message, created_at')
+        .eq('user_id', linkedUserId)
+        .order('created_at', { ascending: false })
+        .limit(limit),
+      db.from('stories')
+        .select('id, title, detected_object, created_at')
+        .eq('user_id', linkedUserId)
+        .eq('status', 'completed')
+        .order('created_at', { ascending: false })
+        .limit(limit),
+    ]);
+
+    const combined = [
+      ...rows,
+      ...(exploreRes.data ?? []).map((row: any) => ({
+        id: row.id,
+        activity_type: 'explore',
+        title: (row.question as { prompt?: string } | null)?.prompt ?? 'Jelajah Cilik',
+        score: row.is_correct ? 100 : 0,
+        points_awarded: row.points_awarded ?? 0,
+        result_summary: row.is_correct ? 'Jawaban benar' : 'Jawaban belum tepat',
+        created_at: row.created_at,
+      })),
+      ...(sketchRes.data ?? []).map((row: any) => ({
+        id: row.id,
+        activity_type: 'sketch_challenge',
+        title: `Sketch Challenge: ${row.level_id}`,
+        score: row.score_awarded ?? 0,
+        points_awarded: row.score_awarded ?? 0,
+        result_summary: row.feedback_message ?? `${row.stars_earned ?? 0} bintang`,
+        created_at: row.created_at,
+      })),
+      ...(storyRes.data ?? []).map((row: any) => ({
+        id: row.id,
+        activity_type: 'story',
+        title: row.title ?? row.detected_object ?? 'Cerita SKETCHOO',
+        score: null,
+        points_awarded: 0,
+        result_summary: 'Cerita berhasil dibuat',
+        created_at: row.created_at,
+      })),
+    ]
+      .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
+      .slice(0, limit);
+
+    return { items: combined, next_cursor: null };
   }
 
   async createSession(user: AuthUser, input: CreateSessionDto) {
@@ -236,6 +349,51 @@ export class AdminFoundationService {
     this.throwOnError(error, 'session-scope-check');
     if (!data) throw new NotFoundException('Sesi tidak ditemukan atau tidak dapat diakses.');
     return data;
+  }
+
+  private async resolveLinkedUserId(schoolId: string, studentId: string): Promise<string | null> {
+    const db = this.access.getClient();
+    const withUser = await db
+      .from('students')
+      .select('user_id, created_by_user_id')
+      .eq('id', studentId)
+      .eq('school_id', schoolId)
+      .maybeSingle();
+
+    let userId: string | null = null;
+    let createdByUserId: string | null = null;
+
+    if (
+      withUser.error &&
+      (withUser.error.code === '42703' ||
+        withUser.error.code === 'PGRST204' ||
+        (withUser.error.message ?? '').includes('user_id'))
+    ) {
+      const fallback = await db
+        .from('students')
+        .select('created_by_user_id')
+        .eq('id', studentId)
+        .eq('school_id', schoolId)
+        .maybeSingle();
+      createdByUserId = (fallback.data as { created_by_user_id?: string | null } | null)?.created_by_user_id ?? null;
+    } else if (!withUser.error && withUser.data) {
+      const row = withUser.data as { user_id?: string | null; created_by_user_id?: string | null };
+      userId = row.user_id ?? null;
+      createdByUserId = row.created_by_user_id ?? null;
+    }
+
+    if (userId) return userId;
+    if (!createdByUserId) return null;
+
+    // Jika pembuat record bukan admin sekolah di school_memberships, berarti siswa join sendiri.
+    const { data: membership } = await db
+      .from('school_memberships')
+      .select('id')
+      .eq('school_id', schoolId)
+      .eq('user_id', createdByUserId)
+      .limit(1)
+      .maybeSingle();
+    return membership ? null : createdByUserId;
   }
 
   private throwOnError(error: { code?: string; status?: number } | null, operation: string) {
