@@ -45,9 +45,12 @@ export interface GeneratedStoryResult {
   scenes: GeneratedStoryScene[];
 }
 
+const KEY_COOLDOWN_MS = 60_000;
+
 @Injectable()
 export class GeminiStoryClient {
   private readonly logger = new Logger(GeminiStoryClient.name);
+  private readonly keyCooldownUntil = new Map<string, number>();
 
   async generateFromImage(
     buffer: Buffer,
@@ -66,8 +69,7 @@ export class GeminiStoryClient {
     mlTitle?: string,
     mlStoryText?: string,
   ): Promise<GeneratedStoryResult> {
-    const apiKey = process.env['GEMINI_API_KEY']?.trim();
-    if (!apiKey) {
+    if (this.resolveApiKeys().length === 0) {
       return GeminiStoryClient.buildStoryFromObjectFallback(
         detectedObject,
         mlTitle,
@@ -94,39 +96,102 @@ export class GeminiStoryClient {
   private async callGemini(
     requestBody: Record<string, unknown>,
   ): Promise<GeneratedStoryResult> {
-    const apiKey = process.env['GEMINI_API_KEY']?.trim();
-    if (!apiKey) {
+    const keys = this.orderedApiKeys();
+    if (keys.length === 0) {
       throw new Error('GEMINI_API_KEY belum dikonfigurasi di backend.');
     }
 
     const model = process.env['GEMINI_MODEL']?.trim() || 'gemini-2.5-flash';
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+    let lastError: Error | null = null;
 
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(requestBody),
-      signal: AbortSignal.timeout(25_000),
-    });
+    for (let i = 0; i < keys.length; i++) {
+      const apiKey = keys[i]!;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
 
-    if (!response.ok) {
-      const text = await response.text();
-      this.logger.error(`Gemini HTTP ${response.status}: ${text}`);
-      throw new Error(`Gemini API gagal dengan status ${response.status}`);
+      try {
+        const response = await fetch(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(requestBody),
+          signal: AbortSignal.timeout(25_000),
+        });
+
+        if (!response.ok) {
+          const text = await response.text();
+          this.logger.warn(
+            `Gemini key #${i + 1} (${this.maskKey(apiKey)}) HTTP ${response.status}: ${text.slice(0, 200)}`,
+          );
+          lastError = new Error(`Gemini API gagal dengan status ${response.status}`);
+          if (this.shouldTryNextKey(response.status) && i < keys.length - 1) {
+            this.keyCooldownUntil.set(apiKey, Date.now() + KEY_COOLDOWN_MS);
+            continue;
+          }
+          throw lastError;
+        }
+
+        const payload = (await response.json()) as {
+          candidates?: Array<{
+            content?: { parts?: Array<{ text?: string }> };
+          }>;
+        };
+
+        const rawText = payload.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (!rawText) {
+          throw new Error('Response Gemini tidak berisi kandidat teks.');
+        }
+
+        this.keyCooldownUntil.delete(apiKey);
+        return GeminiStoryClient.parseAndNormalize(JSON.parse(rawText));
+      } catch (err) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+        if (i < keys.length - 1) {
+          this.keyCooldownUntil.set(apiKey, Date.now() + KEY_COOLDOWN_MS);
+          continue;
+        }
+        throw lastError;
+      }
     }
 
-    const payload = (await response.json()) as {
-      candidates?: Array<{
-        content?: { parts?: Array<{ text?: string }> };
-      }>;
-    };
+    throw lastError ?? new Error('GEMINI_API_KEY belum dikonfigurasi di backend.');
+  }
 
-    const rawText = payload.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!rawText) {
-      throw new Error('Response Gemini tidak berisi kandidat teks.');
+  private resolveApiKeys(): string[] {
+    const rawValues = [
+      process.env['GEMINI_API_KEY'],
+      process.env['GEMINI_API_KEYS'],
+      ...Array.from({ length: 10 }, (_, idx) => process.env[`GEMINI_API_KEY_${idx + 1}`]),
+    ];
+    const seen = new Set<string>();
+    const result: string[] = [];
+    for (const raw of rawValues) {
+      if (!raw) continue;
+      for (const part of raw.split(/[\s,;]+/)) {
+        const clean = part.trim();
+        if (clean && !seen.has(clean)) {
+          seen.add(clean);
+          result.push(clean);
+        }
+      }
     }
+    return result;
+  }
 
-    return GeminiStoryClient.parseAndNormalize(JSON.parse(rawText));
+  private orderedApiKeys(): string[] {
+    const keys = this.resolveApiKeys();
+    if (keys.length <= 1) return keys;
+    const now = Date.now();
+    const active = keys.filter((k) => (this.keyCooldownUntil.get(k) ?? 0) <= now);
+    const cooled = keys.filter((k) => (this.keyCooldownUntil.get(k) ?? 0) > now);
+    return [...active, ...cooled];
+  }
+
+  private shouldTryNextKey(status: number): boolean {
+    return status === 400 || status === 401 || status === 403 || status === 429 || status >= 500;
+  }
+
+  private maskKey(key: string): string {
+    if (key.length <= 8) return '***';
+    return `${key.slice(0, 6)}...${key.slice(-4)}`;
   }
 
   static buildStoryFromObjectFallback(

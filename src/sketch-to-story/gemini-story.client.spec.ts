@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GeminiStoryClient } from './gemini-story.client.js';
 
 describe('GeminiStoryClient.parseAndNormalize', () => {
@@ -59,5 +59,72 @@ describe('GeminiStoryClient.parseAndNormalize', () => {
         scenes: [],
       }),
     ).toThrow();
+  });
+});
+
+describe('GeminiStoryClient multi-key fallback', () => {
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env['GEMINI_API_KEY'];
+  const originalKeys = process.env['GEMINI_API_KEYS'];
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    if (originalKey === undefined) delete process.env['GEMINI_API_KEY'];
+    else process.env['GEMINI_API_KEY'] = originalKey;
+    if (originalKeys === undefined) delete process.env['GEMINI_API_KEYS'];
+    else process.env['GEMINI_API_KEYS'] = originalKeys;
+    vi.restoreAllMocks();
+  });
+
+  it('rotates to backup key when primary key returns 429 and remembers working key', async () => {
+    process.env['GEMINI_API_KEY'] = 'key-primary, key-backup';
+    delete process.env['GEMINI_API_KEYS'];
+
+    const usedKeys: string[] = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      const key = url.searchParams.get('key') ?? '';
+      usedKeys.push(key);
+      if (key === 'key-primary') {
+        return new Response('quota exceeded', { status: 429 });
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      judul: 'Kucing Pintar',
+                      pesan_moral: 'Rajin belajar.',
+                      scenes: [
+                        {
+                          teks: 'Kucing membaca buku.',
+                          scene_theme: 'home',
+                          motion_type: 'idle_bounce',
+                          sfx_type: 'sparkle',
+                        },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const client = new GeminiStoryClient();
+    const res1 = await client.generateFromDetectedObject('kucing');
+    expect(res1.judul).toBe('Kucing Pintar');
+    expect(usedKeys).toEqual(['key-primary', 'key-backup']);
+
+    // Request kedua langsung pakai backup tanpa memukul primary lagi selama cooldown.
+    const res2 = await client.generateFromDetectedObject('kucing');
+    expect(res2.judul).toBe('Kucing Pintar');
+    expect(usedKeys).toEqual(['key-primary', 'key-backup', 'key-backup']);
   });
 });
